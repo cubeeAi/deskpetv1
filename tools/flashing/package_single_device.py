@@ -1,4 +1,6 @@
 import argparse
+import json
+import os
 import shutil
 from pathlib import Path
 
@@ -36,14 +38,25 @@ def detect_python_env(root: Path) -> Path | None:
 
 
 def copy_runtime(runtime_dir: Path, destination_dir: Path):
+    """复制本地运行时；Windows 长 SN 目录使用扩展路径，跳过可重新生成的字节码缓存。"""
     destination_dir.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(runtime_dir, destination_dir, dirs_exist_ok=True)
+    source = str(runtime_dir.resolve())
+    destination = str(destination_dir.resolve())
+    if os.name == "nt":
+        # 不修改系统长路径开关；仅为本次文件复制使用 Windows 扩展绝对路径。
+        source = "\\\\?\\UNC\\" + source[2:] if source.startswith("\\\\") else "\\\\?\\" + source
+        destination = "\\\\?\\UNC\\" + destination[2:] if destination.startswith("\\\\") else "\\\\?\\" + destination
+    shutil.copytree(source, destination, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"))
 
 
 def package_device(root: Path, build_dir: Path, factory_bin_dir: Path, output_dir: Path, device_id: str):
+    """根据双槽构建元数据生成烧录包；拒绝将旧分区固件混入新地址脚本。"""
     bootloader = build_dir / "bootloader" / "bootloader.bin"
     partition_table = build_dir / "partition_table" / "partition-table.bin"
     app_bin = build_dir / "deskpetv1.bin"
+    ota_data = build_dir / "ota_data_initial.bin"
+    flash_args = build_dir / "flasher_args.json"
     factory_nvs = factory_bin_dir / f"{device_id}.bin"
 
     flash_script = root / "tools" / "flashing" / "flash_package.bat"
@@ -53,6 +66,14 @@ def package_device(root: Path, build_dir: Path, factory_bin_dir: Path, output_di
     require_file(bootloader, "bootloader.bin")
     require_file(partition_table, "partition-table.bin")
     require_file(app_bin, "app.bin")
+    require_file(ota_data, "ota_data_initial.bin")
+    require_file(flash_args, "flasher_args.json")
+    metadata = json.loads(flash_args.read_text(encoding="utf-8"))
+    expected = {"bootloader": 0, "partition-table": 0x8000, "app": 0x20000, "otadata": 0x10000}
+    if any(int(metadata.get(key, {}).get("offset", "-1"), 0) != value for key, value in expected.items()):
+        raise ValueError("当前构建不是 DeskBuddy 双槽 OTA 分区，请按 sdkconfig.defaults 重新构建。")
+    if app_bin.stat().st_size > 0x1F0000:
+        raise ValueError("固件超出 OTA 槽位容量。")
     require_file(factory_nvs, "factory_nvs.bin")
     require_file(flash_script, "flash_package.bat")
     require_file(flash_readme, "README-烧录说明.txt")
@@ -64,6 +85,7 @@ def package_device(root: Path, build_dir: Path, factory_bin_dir: Path, output_di
     copy_file(bootloader, firmware_dir / "bootloader.bin")
     copy_file(partition_table, firmware_dir / "partition-table.bin")
     copy_file(app_bin, firmware_dir / "app.bin")
+    copy_file(ota_data, firmware_dir / "ota_data_initial.bin")
     copy_file(factory_nvs, firmware_dir / "factory_nvs.bin")
     copy_file(flash_script, package_dir / "一键烧录.bat")
     copy_file(flash_readme, package_dir / "README-烧录说明.txt")
@@ -79,7 +101,10 @@ def package_device(root: Path, build_dir: Path, factory_bin_dir: Path, output_di
                 "  bootloader.bin      -> 0x0",
                 "  partition-table.bin -> 0x8000",
                 "  factory_nvs.bin     -> 0xD000",
-                "  app.bin             -> 0x10000",
+                "  ota_data_initial.bin -> 0x10000",
+                "  app.bin             -> 0x20000",
+                "旧单分区首次迁移：运行 一键烧录.bat COM7 migrate-factory；保留 0x9000 默认 NVS，0xD000 写入本包设备的出厂凭据。",
+                "本包包含上述设备的一机一码凭据，只用于对应设备的本地出厂烧录；不能上传 OTA 平台或用于其他设备。",
             ]
         ),
         encoding="utf-8",

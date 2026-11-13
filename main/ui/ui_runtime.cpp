@@ -137,7 +137,7 @@ void draw_ultra_pro_eye(Eye &eye, bool is_left)
         g_display.fill_circle(static_cast<int16_t>(px + pw - 4), static_cast<int16_t>(py + 4), 2, 1);
     }
 
-    draw_eyelid_mask(eye.x, eye.y, eye.w, eye.h, g_eyes.current_mood, is_left);
+    draw_eyelid_mask(eye.x, eye.y, eye.w, eye.h, g_eyes.mood.displayed(), is_left);
 }
 
 void update_physics_and_mood()
@@ -203,7 +203,7 @@ void update_physics_and_mood()
         float base_w = 36.0F;
         float base_h = 36.0F + g_eyes.breath_val;
 
-        switch (g_eyes.current_mood) {
+        switch (g_eyes.mood.displayed()) {
         case MOOD_HAPPY:
         case MOOD_LOVE:
             g_eyes.left_eye.target_w = 40.0F;
@@ -259,11 +259,11 @@ void draw_emo_page()
 {
     update_physics_and_mood();
 
-    if (g_eyes.current_mood == MOOD_LOVE) {
+    if (g_eyes.mood.displayed() == MOOD_LOVE) {
         g_display.draw_bitmap(56, 0, bmp_heart, 16, 16, 1);
-    } else if (g_eyes.current_mood == MOOD_SLEEPY) {
+    } else if (g_eyes.mood.displayed() == MOOD_SLEEPY) {
         g_display.draw_bitmap(110, 0, bmp_zzz, 16, 16, 1);
-    } else if (g_eyes.current_mood == MOOD_ANGRY) {
+    } else if (g_eyes.mood.displayed() == MOOD_ANGRY) {
         g_display.draw_bitmap(56, 0, bmp_anger, 16, 16, 1);
     }
 
@@ -595,7 +595,7 @@ void draw_weather_page()
 {
     if (!has_weather_location_config()) {
         draw_tiny_text(10, 16, "请配天气位置", 1, 1);
-        draw_tiny_text(10, 40, "请到配置页设置", 1, 1);
+        draw_tiny_text(10, 40, "请在终端设置", 1, 1);
         return;
     }
     if (!g_weather.has_current && !g_wifi_connected.load()) {
@@ -785,52 +785,66 @@ void save_weather_theme_selection()
     g_ui.weather_theme_picker_active = false;
 }
 
+void set_current_mood(int mood)
+{
+    if (g_eyes.mood.select(mood, static_cast<uint32_t>(millis()), esp_random(), esp_random())) {
+        g_eyes.last_saccade = 0;
+    }
+}
+
+void poll_random_mood()
+{
+    const uint32_t now = static_cast<uint32_t>(millis());
+    if (g_eyes.mood.due(now) && g_eyes.mood.tick(now, esp_random(), esp_random())) {
+        g_eyes.last_saccade = 0;
+    }
+}
+
+// 任意页面共用十秒配网手势；页面长按等待松手，单击/双击维持原交互。
 void handle_touch()
 {
     const bool pin_state = gpio_get_level(kTouchPin) != 0;
     const unsigned long now = millis();
     const int page_before = g_ui.current_page;
-
-    if (pin_state && !g_ui.last_pin_state) {
-        g_ui.press_start_time = now;
-        g_ui.long_press_handled = false;
-    } else if (pin_state && g_ui.last_pin_state) {
-        if ((now - g_ui.press_start_time > kLongPressTimeMs) && !g_ui.long_press_handled) {
-            g_ui.last_page_switch = now;
-            if (g_ui.weather_theme_picker_active) {
-                save_weather_theme_selection();
-            } else if (g_ui.current_page == PAGE_EMO) {
-                g_eyes.current_mood += 1;
-                if (g_eyes.current_mood > MOOD_SUSPICIOUS) {
-                    g_eyes.current_mood = MOOD_NORMAL;
-                }
-                g_eyes.last_saccade = 0;
-            } else if (g_ui.current_page == PAGE_CLOCK) {
-                g_ui.current_page = PAGE_WORLD_CLOCK;
-            } else if (g_ui.current_page == PAGE_WEATHER) {
-                enter_weather_theme_picker();
-            } else if (g_ui.current_page == PAGE_WORLD_CLOCK) {
-                g_ui.current_page = PAGE_FORECAST;
-            } else if (g_ui.current_page == PAGE_FORECAST) {
-                g_ui.current_page = PAGE_PIXEL_TEST;
-                g_ui.pixel_test_pattern = 0;
-            } else if (g_ui.current_page == PAGE_PIXEL_TEST) {
-                g_ui.current_page = PAGE_FORECAST;
-            }
-            g_ui.long_press_handled = true;
-            publish_touch_event("long", now - g_ui.press_start_time, page_before, g_ui.current_page);
-            publish_telemetry_if_connected();
-        }
-    } else if (!pin_state && g_ui.last_pin_state) {
-        if ((now - g_ui.press_start_time < kLongPressTimeMs) && !g_ui.long_press_handled) {
-            g_ui.tap_counter += 1;
-            g_ui.last_tap_time = now;
-        }
+    if (g_ui.config_restart_pending) return;
+    if (pin_state && !g_ui.touch.pressed()) {
+        g_ui.config_request_error = ESP_OK;
+        ESP_LOGI(kTag, "touch pressed; hold for 10000 ms to enter Wi-Fi setup");
     }
-
-    g_ui.last_pin_state = pin_state;
-
-    if (g_ui.tap_counter > 0 && now - g_ui.last_tap_time > kDoubleTapDelayMs) {
+    const TouchAction action = g_ui.touch.update(pin_state, static_cast<uint32_t>(now));
+    if (action == TouchAction::EnterConfig) {
+        g_ui.tap_counter = 0;
+        g_ui.config_request_error = request_config_mode_on_restart(ConfigModeRequest::TouchHold);
+        publish_touch_event("long", g_ui.touch.last_duration(), page_before, g_ui.current_page);
+        return;
+    }
+    if (action == TouchAction::PageLongPress) {
+        g_ui.tap_counter = 0;
+        g_ui.last_page_switch = now;
+        if (g_ui.weather_theme_picker_active) {
+            save_weather_theme_selection();
+        } else if (g_ui.current_page == PAGE_EMO) {
+            set_current_mood((g_eyes.mood.selected() + 1) % (MOOD_RANDOM + 1));
+        } else if (g_ui.current_page == PAGE_CLOCK) {
+            g_ui.current_page = PAGE_WORLD_CLOCK;
+        } else if (g_ui.current_page == PAGE_WEATHER) {
+            enter_weather_theme_picker();
+        } else if (g_ui.current_page == PAGE_WORLD_CLOCK) {
+            g_ui.current_page = PAGE_FORECAST;
+        } else if (g_ui.current_page == PAGE_FORECAST) {
+            g_ui.current_page = PAGE_PIXEL_TEST;
+            g_ui.pixel_test_pattern = 0;
+        } else if (g_ui.current_page == PAGE_PIXEL_TEST) {
+            g_ui.current_page = PAGE_FORECAST;
+        }
+        publish_touch_event("long", g_ui.touch.last_duration(), page_before, g_ui.current_page);
+        publish_telemetry_if_connected();
+    } else if (action == TouchAction::Tap) {
+        g_ui.tap_counter += 1;
+        g_ui.last_tap_time = now;
+    }
+    // 按住期间不消费此前单击；长按会清理单击计数，避免进入配网前切换页面。
+    if (!g_ui.touch.pressed() && g_ui.tap_counter > 0 && now - g_ui.last_tap_time > kDoubleTapDelayMs) {
         g_ui.last_page_switch = now;
         if (g_ui.tap_counter == 2) {
             if (g_ui.weather_theme_picker_active) {
@@ -839,7 +853,7 @@ void handle_touch()
                 apply_display_brightness(g_ui.high_brightness ? 10 : 100);
                 publish_telemetry_if_connected();
             }
-            publish_touch_event("double", now - g_ui.press_start_time, page_before, g_ui.current_page);
+            publish_touch_event("double", g_ui.touch.last_duration(), page_before, g_ui.current_page);
         } else {
             if (g_ui.weather_theme_picker_active) {
                 step_weather_theme_preview(1);
@@ -855,7 +869,7 @@ void handle_touch()
                     g_ui.current_page = PAGE_EMO;
                 }
             }
-            publish_touch_event("short", now - g_ui.press_start_time, page_before, g_ui.current_page);
+            publish_touch_event("short", g_ui.touch.last_duration(), page_before, g_ui.current_page);
             if (!g_ui.weather_theme_picker_active) {
                 publish_telemetry_if_connected();
             }
@@ -864,9 +878,11 @@ void handle_touch()
     }
 }
 
+// 启动前三秒检测 GPIO7 高电平；记录实际读值，便于核对临时跳线是否生效。
 bool should_force_config_mode()
 {
-    ESP_LOGI(kTag, "checking force-config touch hold for %lu ms", kConfigHoldMs);
+    ESP_LOGI(kTag, "checking force-config: GPIO%d initial=%d window=%lu ms",
+        static_cast<int>(kTouchPin), gpio_get_level(kTouchPin), kConfigHoldMs);
     const unsigned long start = millis();
     while (millis() - start < kConfigHoldMs) {
         if (gpio_get_level(kTouchPin) != 0) {
@@ -879,9 +895,45 @@ bool should_force_config_mode()
     return false;
 }
 
+// 在 128×64 单色屏绘制配网等待、失败或长按进度，文字与进度条都保持在可视区域。
+static void draw_config_touch_prompt(uint32_t now)
+{
+    if (g_ui.config_restart_pending) {
+        draw_tiny_text(22, 18, "正在进入配网", 1);
+        draw_tiny_text(46, 40, "请稍候", 1);
+        return;
+    }
+    if (g_ui.config_request_error != ESP_OK) {
+        draw_tiny_text(16, 16, g_ui.config_request_error == ESP_ERR_INVALID_STATE ? "设备忙请稍候" : "配网启动失败", 1);
+        draw_tiny_text(16, 38, "松开后再重试", 1);
+        return;
+    }
+    const uint32_t duration = std::min(g_ui.touch.elapsed(now), kConfigTouchHoldMs);
+    draw_tiny_text(12, 4, "继续按住进入配网", 1);
+    draw_tiny_text(18, 22, "松手执行原操作", 1);
+    char counter[24];
+    const uint32_t remaining_tenths = (kConfigTouchHoldMs - duration + 99) / 100;
+    std::snprintf(counter, sizeof(counter), "还需%lu.%lu秒",
+        static_cast<unsigned long>(remaining_tenths / 10), static_cast<unsigned long>(remaining_tenths % 10));
+    draw_tiny_text(static_cast<int16_t>((kScreenWidth - tiny_text_width(counter)) / 2), 37, counter, 1);
+    g_display.fill_rect(14, 51, 100, 8, 1);
+    g_display.fill_rect(15, 52, 98, 6, 0);
+    const uint32_t progress = duration - kConfigPromptDelayMs;
+    const int16_t width = static_cast<int16_t>(96 * progress / (kConfigTouchHoldMs - kConfigPromptDelayMs));
+    if (width > 0) g_display.fill_rect(16, 53, width, 4, 1);
+}
+
+// 渲染当前业务页面；长按进入配网期间优先展示进度与结果，不改变所选页面。
 void render_page()
 {
     g_display.clear_display();
+    const uint32_t now = static_cast<uint32_t>(millis());
+    if (g_ui.config_restart_pending || g_ui.touch.showing_hold(now) ||
+        (g_ui.touch.pressed() && g_ui.config_request_error != ESP_OK)) {
+        draw_config_touch_prompt(now);
+        g_display.display();
+        return;
+    }
     switch (g_ui.current_page) {
     case PAGE_EMO:
         draw_emo_page();

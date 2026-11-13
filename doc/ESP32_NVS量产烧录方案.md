@@ -41,7 +41,10 @@
 nvs,           data, nvs,     0x9000,   0x4000,
 factory_nvs,   data, nvs,     0xD000,   0x2000,    readonly
 phy_init,      data, phy,     0xF000,   0x1000,
-factory,       app,  factory, 0x10000,  0x300000,
+otadata,       data, ota,     0x10000,  0x2000,
+ota_state,     data, nvs,     0x12000,  0xE000,
+ota_0,         app,  ota_0,   0x20000,  0x1F0000,
+ota_1,         app,  ota_1,   0x210000, 0x1F0000,
 ```
 
 ## 从 Excel 生成 factory_nvs.bin
@@ -58,8 +61,9 @@ Excel 表头要求：
 ```powershell
 python tools\factory_nvs\generate_factory_nvs_from_excel.py `
   --excel "C:\path\to\licenses-deskbuddy-v1.xlsx" `
-  --mqtt-host "43.153.134.2" `
-  --mqtt-port 1883 `
+  --mqtt-host "mqtt.cubee.chat" `
+  --mqtt-port 8883 `
+  --product-key "CBDBTHKJHOJH" `
   --output-dir "tools\factory_nvs\output"
 ```
 
@@ -80,6 +84,7 @@ Cubee-deskbuddy-v1-000011/
     bootloader.bin
     partition-table.bin
     app.bin
+    ota_data_initial.bin
     factory_nvs.bin
   tools/
     runtime/
@@ -109,6 +114,7 @@ tools/flashing/package/deskbuddy-v1-000011/
     bootloader.bin
     partition-table.bin
     app.bin
+    ota_data_initial.bin
     factory_nvs.bin
   tools/
     runtime/
@@ -161,7 +167,8 @@ tools/flashing/package/deskbuddy-v1-000011/tools/runtime/
 - `bootloader.bin` -> `0x0`
 - `partition-table.bin` -> `0x8000`
 - `factory_nvs.bin` -> `0xD000`
-- `app.bin` -> `0x10000`
+- `ota_data_initial.bin` -> `0x10000`
+- `app.bin` -> `0x20000`
 
 ## 小白操作流程
 
@@ -176,3 +183,5 @@ tools/flashing/package/deskbuddy-v1-000011/tools/runtime/
 - `factory_nvs.bin` 必须和设备 SN 对应，不能混用
 - 如果更换分区大小，生成 NVS bin 时的 `--size` 要同步修改
 - 如果更换分区地址，`一键烧录.bat` 中的 `0xD000` 也要同步修改
+
+旧单 factory 分区首次迁移需要 USB 更新 bootloader 和分区表，并清除新的 OTA 元数据区域。详见 [OTA 接入与迁移](OTA接入与迁移.md)。普通 USB 重刷不得用于尚未终结的 OTA 任务。

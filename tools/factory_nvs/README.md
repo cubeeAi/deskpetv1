@@ -33,13 +33,16 @@
 
 CSV 用于审阅，BIN 用于烧录到 `factory_nvs` 分区。
 
+正式 MQTT 参数为 `mqtt.cubee.chat:8883`，固件使用 TLS 并校验证书链与主机名。主机字段不带协议前缀；生成工具默认端口为 8883。
+
 ## 典型用法
 
 ```powershell
 python tools\factory_nvs\generate_factory_nvs_from_excel.py `
   --excel "C:\path\to\licenses-deskbuddy-v1.xlsx" `
-  --mqtt-host "43.153.134.2" `
-  --mqtt-port 1883 `
+  --mqtt-host "mqtt.cubee.chat" `
+  --mqtt-port 8883 `
+  --product-key "CBDBTHKJHOJH" `
   --output-dir "tools\factory_nvs\output"
 ```
 
@@ -72,3 +75,15 @@ python tools\factory_nvs\generate_factory_nvs_from_excel.py `
 - 分区大小：`0x2000`
 
 如果你修改了分区大小，生成脚本里的 `--size` 也要同步调整。
+
+生成器会将有效 NVS 数据按 `--size` 补齐为擦除态 `0xFF`。新版 SDK 对只读 NVS 可能只输出已用页，补齐后 USB 烧录覆盖整个专用分区，避免上次烧录的剩余页影响设备身份。超出分区容量或未按 `0x1000` 页对齐的产物拒绝打包。
+
+## 一机一码与 OTA
+
+Excel 的设备密钥是本机 MQTT 登录凭据，与 OTA 的 ECDSA 签名密钥不同。出厂时按设备 SN 生成唯一 `factory_nvs.bin`，烧录到 `0xD000` 的 `factory_nvs/factory_cfg`；该分区在固件运行时只读，SN 和 secret 不编译进通用应用。
+
+当前硬件型号为 `CB-DPT-001`；NVS 的 `product_key` 使用平台产品标识 `CBDBTHKJHOJH`，旧值 `deskbuddy-v1` 仍作为产品迁移别名接受。硬件型号与产品标识是不同字段，改型号不要求重新生成设备身份。
+
+本地完整烧录包包含对应设备的 `factory_nvs.bin`，只用于该设备，USB 烧录会写入包内凭据。不得用同一设备包烧录其他设备。CSV 与 BIN 均含敏感信息，保存在 Git 忽略的输出目录，不加入公用 OTA 包。
+
+公用 OTA 文件只包含目标版本的原始应用，以及用于验签的公开公钥；不包含 Excel、出厂 NVS、设备 secret 或签名私钥。设备升级只写非活动应用槽，保留原出厂身份及设备密钥。后续发布仍须遵守 [OTA 兼容规则](../../doc/OTA接入与迁移.md#后续版本可升级性)，不能通过应用 OTA 更改出厂分区位置。

@@ -1,0 +1,5 @@
+#ifndef DESKBUDDY_OTA_KEY_H
+#define DESKBUDDY_OTA_KEY_H
+// 只包含预置信任公钥；签名私钥永不进入设备。未配置时 OTA 必须拒绝。
+static const char DESKBUDDY_OTA_PUBLIC_KEY_PEM[] = "@DESKBUDDY_OTA_PUBLIC_KEY_PEM@";
+#endif

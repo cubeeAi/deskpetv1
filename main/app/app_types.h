@@ -6,6 +6,10 @@
 #include <string>
 
 #include "arduino_compat.h"
+#include "services/device_config.h"
+#include "services/mood_controller.h"
+#include "services/ota/deskbuddy_identity.h"
+#include "ui/touch_gesture.h"
 
 extern "C" {
 #include "driver/gpio.h"
@@ -38,20 +42,20 @@ constexpr char kNtpServer[] = "pool.ntp.org";
 constexpr char kConfigNamespace[] = "deskbuddy";
 constexpr char kFactoryNvsPartition[] = "factory_nvs";
 constexpr char kFactoryConfigNamespace[] = "factory_cfg";
+// 旧出厂配置用产品短名作为 product_key；该迁移别名不随硬件型号调整。
+constexpr char kLegacyFactoryProductKey[] = "deskbuddy-v1";
 
 constexpr unsigned long kConfigHoldMs = 3000;
-constexpr unsigned long kLongPressTimeMs = 800;
 constexpr unsigned long kDoubleTapDelayMs = 300;
 constexpr unsigned long kTelemetryIntervalMs = 40000;
 constexpr unsigned long kWeatherRefreshMs = 600000;
 constexpr unsigned long kWeatherRequestTimeoutMs = 15000;
 constexpr unsigned long kRestartDelayMs = 1500;
 constexpr int kWifiConnectTimeoutMs = 15000;
-constexpr size_t kRecentReqCacheSize = 12;
-constexpr char kFirmwareVersion[] = "1.0.0";
-// MQTT 默认配置仅用于开发兜底；量产时应优先从 factory_nvs 分区读取一机一码配置。
-constexpr char kMqttBrokerHost[] = "43.153.134.2";
-constexpr int kMqttBrokerPort = 1883;
+constexpr char kFirmwareVersion[] = DESKBUDDY_FIRMWARE_VERSION;
+// 正式入口使用 TLS；量产身份优先读取 factory_nvs，缺少真实密钥时禁止连接。
+constexpr char kMqttBrokerHost[] = "mqtt.cubee.chat";
+constexpr int kMqttBrokerPort = 8883;
 constexpr char kMqttDeviceId[] = "deskbuddy-v1-000011";
 constexpr char kMqttSecret[] = "REPLACE_WITH_DEVICE_SECRET";
 
@@ -65,18 +69,6 @@ enum Page : int {
     PAGE_WORLD_CLOCK = 3,
     PAGE_FORECAST = 4,
     PAGE_PIXEL_TEST = 5,
-};
-
-enum Mood : int {
-    MOOD_NORMAL = 0,
-    MOOD_HAPPY = 1,
-    MOOD_SURPRISED = 2,
-    MOOD_SLEEPY = 3,
-    MOOD_ANGRY = 4,
-    MOOD_SAD = 5,
-    MOOD_EXCITED = 6,
-    MOOD_LOVE = 7,
-    MOOD_SUSPICIOUS = 8,
 };
 
 enum WeatherTheme : int {
@@ -96,16 +88,6 @@ struct ForecastDay {
     float temp_max = 0.0F;
     int humidity = 0;
     bool valid = false;
-};
-
-struct DeviceConfig {
-    std::string ssid;
-    std::string pass;
-    std::string city;
-    std::string latitude;
-    std::string longitude;
-    std::string tz;
-    std::string weather_theme = "classic";
 };
 
 struct WeatherData {
@@ -131,9 +113,9 @@ struct UiState {
     int weather_theme_original = WEATHER_THEME_CLASSIC;
     int tap_counter = 0;
     unsigned long last_tap_time = 0;
-    bool last_pin_state = false;
-    unsigned long press_start_time = 0;
-    bool long_press_handled = false;
+    TouchGesture touch;
+    bool config_restart_pending = false;
+    esp_err_t config_request_error = ESP_OK;
     unsigned long last_page_switch = 0;
     bool in_config_mode = false;
 };
@@ -208,12 +190,12 @@ struct EyeState {
     unsigned long last_saccade = 0;
     unsigned long saccade_interval = 3000;
     float breath_val = 0.0F;
-    int current_mood = MOOD_NORMAL;
+    MoodController mood;
 };
 
+// 保存 MQTT 连接与天气请求运行态；命令队列和幂等回执由服务层的 CommandInbox 管理。
 struct MqttRuntime {
     esp_mqtt_client_handle_t client = nullptr;
-    bool connected = false;
     std::string broker_uri;
     std::string topic_cmd;
     std::string topic_resp;
@@ -221,8 +203,6 @@ struct MqttRuntime {
     std::string topic_telemetry;
     std::string topic_event;
     std::string topic_req;
-    std::array<std::string, kRecentReqCacheSize> recent_req_ids = {};
-    size_t recent_req_index = 0;
     bool weather_req_pending = false;
     std::string weather_req_id;
     unsigned long weather_req_sent_at = 0;

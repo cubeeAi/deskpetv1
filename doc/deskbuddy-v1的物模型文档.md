@@ -1,696 +1,84 @@
-# 物模型文档
+# DeskBuddy V1 固件物模型
 
-适用范围：DeskBuddy V1  
-产品标识：`deskbuddy-v1`
+产品标识 `CBDBTHKJHOJH`，硬件型号 `deskbuddy-v1`，ESP32-C3 / 128×64 OLED / 触摸输入。平台导入合同的本地副本为 [deskbuddy-v1-thing-model.json](deskbuddy-v1-thing-model.json)，包含 16 个属性、3 个服务、4 个事件，5 个属性可写。
 
----
+## 属性
 
-## 1. 概述
-
-本文档定义 DeskBuddy 显示型桌宠设备的物模型，用于与 MQTT 网关、设备管理后台及业务服务对接。
-
-物模型包含三大类定义：
-
-- **属性（Property）**：设备运行状态、配置状态和服务端天气结果
-- **服务（Service）**：服务端可下发给设备的控制指令
-- **事件（Event）**：设备主动上报的重要行为和异常通知
-
-本产品为**显示型桌宠**，聚焦以下能力：
-
-- OLED 表情与页面展示
-- 屏幕亮度调节
-- 情绪切换
-- 本地配置网页
-- 本地联网与天气同步
-
-本产品**不包含**以下通用 DeskPet 能力：
-
-- 移动控制
-- 电池管理
-- 音量控制
-- 语音播报
-- 动画库下发
-- 碰撞、跌落、语音唤醒等传感器事件
-
----
-
-## 2. 产品与物模型
-
-### 2.1 产品（Product）
-
-产品代表一类设备型号，每个产品包含完整的物模型定义。
-
-| 字段 | 类型 | 说明 |
+| 标识 | 类型 / 访问 | 固件行为 |
 | --- | --- | --- |
-| productKey | string | 产品唯一标识 |
-| productName | string | 产品名称 |
-| description | string | 产品描述 |
-| status | enum | 状态：ACTIVE / DEPRECATED |
+| rssi | int / R | Wi-Fi 信号强度，读取失败时为 0 |
+| wifiConnected | bool / R | 发布时的连接快照，在线状态由平台维护 |
+| configPortalActive | bool / R | 配置门户是否运行 |
+| brightness | int / RW | 0～100，映射 OLED 对比度，不持久化 |
+| currentPage | enum / RW | emo / clock / weather / worldClock / forecast |
+| currentMood | enum / RW | normal / happy / sad / angry / sleepy / excited / love / surprised / suspicious / random（随心） |
+| weatherTheme | enum / RW | classic / compact / centered / dashboard / magazine，保存 NVS 后应用 |
+| location | object / RW | city / latitude / longitude / timezone，完整替换并整组保存 |
+| weatherMain | string / R | 最近接受的天气主状态，最长 64 字符 |
+| weatherDesc | string / R | 最近接受的天气描述，最长 256 字符 |
+| temperature / feelsLike | float / R | 当前温度 / 体感，°C |
+| humidity | int / R | 0～100 |
+| weatherForecast | object / R | days 数组，0～3 项，不含当天 |
+| weatherReady | bool / R | 当前 location 是否已取得可显示的天气 |
+| versionInfo | object / R | 实际硬件、启动 UUID、应用槽位、SemVer 与原始镜像 SHA-256 |
 
-### 2.2 默认产品
+所有控制通过 `writeProperty` 的 `payload.identifier/value`。未知、只读属性或错误类型返回 `BAD_PAYLOAD`。旧 setBrightness / setPage / setEmotion / setWeatherConfig / setWeatherTheme 命令返回 `UNSUPPORTED_TYPE`，调用方须迁移到属性写入。
 
-系统初始化时创建默认产品 `deskbuddy-v1`。
+```json
+{"schemaVersion":1,"type":"writeProperty","reqId":"page-1","ts":"1791072000","payload":{"identifier":"currentPage","value":"forecast"}}
+```
 
-建议产品信息如下：
+情绪下发、遥测使用相同的十个枚举，不接受 idle / confused 别名。`random` 显示名称为“随心”，立即随机显示另一种表情，之后每次随机等待 5～10 秒，再从其余八种表情中选一个；相邻两次不重复。运行期间 `currentMood` 始终上报 `random`，天气刷新不覆盖此模式。写入固定情绪即退出随心；触摸长按的循环也包含随心。固定表情仍可被后续天气变化更新，情绪选择不持久化，重启后恢复默认表情。坏点检测是本地调试页面，云端页面与触摸事件将其映射到 emo，不增加模型外枚举。
 
-| 字段 | 值 |
-| --- | --- |
-| productKey | `deskbuddy-v1` |
-| productName | `DeskBuddy 显示型桌宠` |
-| description | `基于 ESP32 的显示型桌宠，支持亮度调节、情绪切换、本地天气展示和配置网页` |
-| status | `ACTIVE` |
+## 完整位置配置
 
----
+```json
+{"schemaVersion":1,"type":"writeProperty","reqId":"location-1","ts":"1791072000","payload":{"identifier":"location","value":{"city":"深圳","latitude":22.5431,"longitude":114.0579,"timezone":"Asia/Shanghai"}}}
+```
 
-## 3. 属性定义（Property）
+经纬度必须同时为 JSON 数字，范围分别为 −90～90、−180～180；0 是合法位置。timezone 必须为已实现的非空 IANA 时区，最长 64 字符。city 可空或省略，省略即保存空名称，不继承旧名称。拒绝局部对象、未知子字段和 `location.latitude` 等独立写入。
 
-### 3.1 属性结构
+当前支持 Asia/Shanghai、Asia/Chongqing、Asia/Harbin、Asia/Urumqi、PRC、Asia/Tokyo、Asia/Seoul、Asia/Singapore、Asia/Hong_Kong、Asia/Taipei、Asia/Kolkata、Asia/Calcutta、Europe/London、America/New_York、America/Los_Angeles、UTC、Etc/UTC。未知时区拒绝，避免 libc 静默按 UTC 显示。支持规则集中在 `main/services/thing_model.cpp`。
 
-| 字段 | 类型 | 说明 |
+位置使用 `deskbuddy/location_v1` 单个 NVS JSON 值保存；旧 city/lat/lon/tz 配置仍可读。缺少完整位置时默认北京（纬度 39.90469，经度 116.40717），时区为空时默认 Asia/Shanghai。手机配网页仅更新 Wi-Fi，不覆盖已保存的位置和时区。校验或保存失败不应用新配置。成功后清空旧天气缓存、置 weatherReady=false、作废旧请求并查询新位置；DONE 仅证明位置已保存，不证明天气返回。遥测上报完整 location。
+
+## 服务与天气
+
+| 服务 | direction | Topic / 行为 |
 | --- | --- | --- |
-| identifier | string | 属性标识符 |
-| name | string | 属性名称 |
-| dataType | enum | 数据类型 |
-| accessMode | enum | 访问模式：R（只读）/ RW（读写） |
-| required | boolean | 是否必填 |
-| specs | object | 数据规格（取值范围、单位、枚举值等） |
-| description | string | 属性描述 |
+| reboot | CLOUD_TO_DEVICE | cmd → cmd/ack，安排延迟重启；须以新 bootId 验证重新启动 |
+| enterConfigMode | CLOUD_TO_DEVICE | cmd → cmd/ack，无参数，保存一次性配网请求并安排重启；保留 Wi-Fi、位置与出厂身份 |
+| getWeather | DEVICE_TO_CLOUD | req → resp，设备向云端查询天气，不接受该类型下行命令 |
 
-### 3.2 数据类型
+三个服务均为 async。平台当前 DTO 若尚未保留 direction，应按上述方向限制入口，不能将 getWeather 配成下行规则动作。
 
-| 类型 | 说明 | specs 示例 |
+`enterConfigMode` 的服务定义见 [单服务 TSL](enter-config-mode-service.json)。调用载荷允许省略或空对象；其他类型及未知参数返回 BAD_PAYLOAD。ACCEPTED 表示接单，DONE 表示一次性请求已保存并安排约 1.5 秒后的重启，不证明配网页已打开或重新联网。OTA 执行中或已有重启请求时返回 BUSY，保存失败返回 INTERNAL_ERROR，不重启。设备进入配网后暂时离线，离线设备不能接收远程调用。
+
+```json
+{"schemaVersion":1,"type":"enterConfigMode","reqId":"config-1","ts":"1791072000","payload":{}}
+```
+
+本地入口为任意页面持续按住触摸键 10 秒；到第 5 秒才显示配网倒计时与进度，此前保持原页面。页面长按（3 秒至不足 10 秒）在松手后执行，持续按住十秒仅进入配网。一次按压只触发一次配网，松手不再切换页面。手机连接 DeskBuddy-Setup 热点（密码 12345678），打开 http://192.168.4.1，仅填写 Wi-Fi；重新配网不更换一机一码。
+
+getWeather 请求 payload 仍平铺 city、latitude、longitude、timezone。响应通过同一 reqId 绑定当前请求，响应 city/timezone 不覆盖已保存 location。成功载荷包含 city、timezone、weatherMain、weatherDesc、temperature、feelsLike、humidity、weatherForecast.days。单日字段为 date、weatherMain、weatherDesc、tempMin、tempMax、humidity；空数组合法。数值非法、数据不完整或超过三天时拒绝整份响应，保留已接受的天气。
+
+请求 15 秒超时；失败时已有天气标为 stale，仍可显示，weatherReady 表示缓存可用，不保证实时性。位置变化后缓存被清空，不能显示旧位置天气。断线清除在途身份，重连重新查询。
+
+## 版本与 OTA
+
+版本从 ESP-IDF 实际运行镜像读取。versionInfo 包含 schemaVersion=1、hardware、boot、完整 modules 数组和 UTC reportedAt；本产品仅一个 MAIN/FIRMWARE 模块。sha256 包含原始 app.bin 尾部摘要，与平台上传文件一致；bootId 每次启动更新，MQTT 重连保持不变。
+
+顶层 version 已移除，firmwareVersion 仅为 MQTT 网关公共字段。校时前不生成 versionInfo；OTA 恢复进度先以 QoS 1 补报，再发布实际版本。普通 40 秒遥测在恢复报告结束前省略 versionInfo，避免抢先确认 OTA。能力、信任公钥、分区和首次 USB 迁移见 [OTA 接入与迁移](OTA接入与迁移.md)。
+
+## 事件与 MQTT
+
+| 事件 | eventType | params |
 | --- | --- | --- |
-| INT | 整数 | `{"min": 0, "max": 100, "unit": "%"}` |
-| FLOAT | 浮点数 | `{"min": -50, "max": 80, "unit": "°C"}` |
-| BOOL | 布尔值 | `{"0": "否", "1": "是"}` |
-| STRING | 字符串 | `{"maxLength": 64}` |
-| ENUM | 枚举 | `{"clock": "时钟页", "weather": "天气页"}` |
+| touch | info | pressType=short/double/long、durationMs、pageBefore、pageAfter |
+| configPortalEntered | info | reason=boot_hold/wifi_connect_failed/missing_wifi_config/touch_hold/remote_command |
+| wifiConnectFailed | alert | ssid、ESP 原因码 reason、retryCount；不含密码 |
+| weatherRefreshFailed | alert | stage=request/response/parse/timeout、数值 statusCode |
 
-### 3.3 DeskBuddy 属性列表
+事件携带 messageId 和毫秒 timestamp。普通事件的 MQTT outbox 只在本次进程存活期间保留，未连上 MQTT 时产生的事件不保证补报。OTA 的 otaProgress 属于平台 OTA 协议，其任务和发件箱另行持久化。
 
-#### 3.3.1 运行状态属性
-
-| 标识符 | 名称 | 类型 | 访问 | 说明 |
-| --- | --- | --- | --- | --- |
-| rssi | 信号强度 | INT | R | WiFi RSSI，单位 dBm |
-| version | 固件版本 | STRING | R | 固件版本号 |
-| wifiConnected | WiFi 连接状态 | BOOL | R | 是否已连接外部 WiFi |
-| configPortalActive | 配置门户状态 | BOOL | R | 是否处于本地配置网页模式 |
-| brightness | 屏幕亮度 | INT | RW | 0-100，设备内部可按档位映射 |
-| currentPage | 当前页面 | ENUM | R | 当前显示页面 |
-| currentMood | 当前情绪 | ENUM | R | 当前表情情绪 |
-
-#### 3.3.2 非敏感配置状态属性
-
-| 标识符 | 名称 | 类型 | 访问 | 说明 |
-| --- | --- | --- | --- | --- |
-| city | 位置名称 | STRING | R | 本地显示使用的位置名称，可为空 |
-| latitude | 纬度 | FLOAT | R | 天气请求使用的纬度 |
-| longitude | 经度 | FLOAT | R | 天气请求使用的经度 |
-| timezone | 时区 | STRING | R | 设备当前时区 |
-
-#### 3.3.3 天气结果属性
-
-| 标识符 | 名称 | 类型 | 访问 | 说明 |
-| --- | --- | --- | --- | --- |
-| weatherMain | 天气主状态 | STRING | R | 例如 Clear / Clouds / Rain |
-| weatherDesc | 天气描述 | STRING | R | 服务端返回的天气描述文本 |
-| temperature | 当前温度 | FLOAT | R | 单位 °C |
-| feelsLike | 体感温度 | FLOAT | R | 单位 °C |
-| humidity | 湿度 | INT | R | 0-100% |
-| weatherReady | 天气数据可用 | BOOL | R | 是否已成功获取当前天气 |
-| weatherForecast | 未来三天天气预报 | OBJECT | R | 对象结构，格式为 `{"days":[...]}` |
-
-### 3.4 属性规格详情
-
-#### brightness（屏幕亮度）
-
-```json
-{
-  "min": 0,
-  "max": 100,
-  "unit": "%"
-}
-```
-
-说明：
-
-- 云端可按 0-100 表达亮度值
-- 设备内部允许使用分档映射，不要求物理亮度线性一致
-
-#### currentPage（当前页面）
-
-```json
-{
-  "emo": "表情页",
-  "clock": "时钟页",
-  "weather": "天气页",
-  "worldClock": "世界时钟页",
-  "forecast": "天气预报页"
-}
-```
-
-#### currentMood（当前情绪）
-
-```json
-{
-  "normal": "普通",
-  "happy": "开心",
-  "sad": "伤心",
-  "angry": "生气",
-  "sleepy": "困倦",
-  "excited": "兴奋",
-  "love": "喜爱",
-  "surprised": "惊讶",
-  "suspicious": "疑惑"
-}
-```
-
----
-
-## 4. 服务定义（Service）
-
-### 4.1 服务结构
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| identifier | string | 服务标识符（对应 MQTT 指令 `type`） |
-| name | string | 服务名称 |
-| callType | enum | 调用类型：ASYNC / SYNC |
-| inputParams | array | 输入参数列表 |
-| outputParams | array | 输出参数列表 |
-| description | string | 服务描述 |
-
-### 4.2 DeskBuddy 服务列表
-
-| 标识符 | 名称 | 调用类型 | 输入参数 | 说明 |
-| --- | --- | --- | --- | --- |
-| setEmotion | 设置情绪 | ASYNC | emotion | 设置当前显示情绪 |
-| setBrightness | 设置亮度 | ASYNC | brightness | 设置屏幕亮度 |
-| setPage | 切换页面 | ASYNC | page | 切换到指定页面 |
-| setWeatherConfig | 设置天气配置 | ASYNC | city, latitude, longitude, timezone | 更新天气定位配置并立即生效 |
-| reboot | 重启设备 | ASYNC | 无 | 重启设备 |
-
-### 4.3 不适用于 deskbuddy-v1 的通用服务
-
-以下服务虽然出现在通用 MQTT 指令集合中，但**当前产品不实现**：
-
-- `move`
-- `stop`
-- `speak`
-- `playAnimation`
-- `setVolume`
-
-处理要求：
-
-- 若收到上述 `cmd.type`，设备应返回：
-  - `ok = false`
-  - `code = "UNSUPPORTED_TYPE"`
-  - `message = "unsupported command for deskbuddy-v1"`
-
-### 4.4 服务参数详情
-
-#### setEmotion（设置情绪）
-
-| 参数 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| emotion | ENUM | 是 | `idle / happy / sad / angry / sleepy / excited / confused` |
-
-设备侧映射关系：
-
-| 云端 emotion | 设备内部 mood |
-| --- | --- |
-| idle | normal |
-| happy | happy |
-| sad | sad |
-| angry | angry |
-| sleepy | sleepy |
-| excited | excited |
-| confused | suspicious |
-
-说明：
-
-- `love`、`surprised` 为设备本地扩展情绪
-- 当前版本仅上报，不作为云端标准可下发值
-
-#### setBrightness（设置亮度）
-
-| 参数 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| brightness | INT | 是 | 0-100 |
-
-#### setPage（切换页面）
-
-| 参数 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| page | ENUM | 是 | `emo / clock / weather / worldClock / forecast` |
-
-说明：
-
-- 设备收到后应立即切换到指定页面
-- 若页面值不支持，设备应返回 `BAD_PAYLOAD`
-- `page` 的枚举值应与 `currentPage` 属性保持一致
-
-#### setWeatherConfig（设置天气配置）
-
-| 参数 | 类型 | 必填 | 说明 |
-| --- | --- | --- | --- |
-| city | STRING | 否 | 位置名称，仅用于本地显示 |
-| latitude | STRING / FLOAT | 否 | 纬度 |
-| longitude | STRING / FLOAT | 否 | 经度 |
-| timezone | STRING | 否 | 时区字符串 |
-
-说明：
-
-- 至少需要包含一个支持的字段
-- 若更新后 `latitude / longitude / timezone` 为空，设备应返回 `BAD_PAYLOAD`
-- 设备保存配置后应立即生效，并补发遥测
-- 设备不再保存第三方天气 API Key
-- 设备后续应基于已保存的定位配置，通过 MQTT `req/resp` 向服务器请求天气数据
-
-#### reboot（重启设备）
-
-- payload 可为空或省略
-
----
-
-## 5. 事件定义（Event）
-
-### 5.1 事件结构
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| identifier | string | 事件标识符 |
-| name | string | 事件名称 |
-| eventType | enum | 事件类型：INFO / ALERT / ERROR |
-| outputParams | array | 输出参数列表 |
-| description | string | 事件描述 |
-
-### 5.2 DeskBuddy 事件列表
-
-| 标识符 | 名称 | 类型 | 输出参数 | 说明 |
-| --- | --- | --- | --- | --- |
-| touch | 触摸事件 | INFO | pressType, durationMs, pageBefore, pageAfter | 用户触摸交互 |
-| configPortalEntered | 进入配置门户 | INFO | reason | 设备进入本地配置页 |
-| wifiConnectFailed | WiFi 连接失败 | ALERT | ssid, reason, retryCount | 外部 WiFi 连接失败 |
-| weatherRefreshFailed | 天气刷新失败 | ALERT | stage, statusCode | 服务端天气同步失败 |
-
-### 5.3 不适用于 deskbuddy-v1 的通用事件
-
-以下事件**当前产品不产生**，不应出现在默认物模型中：
-
-- `collision`
-- `lowBattery`
-- `fall`
-- `voiceWakeup`
-- `buttonPress`
-
-### 5.4 事件参数详情
-
-#### touch（触摸事件）
-
-| 参数 | 类型 | 说明 |
-| --- | --- | --- |
-| pressType | ENUM | `short / double / long` |
-| durationMs | INT | 触摸时长，单位毫秒 |
-| pageBefore | ENUM | 触摸前页面 |
-| pageAfter | ENUM | 触摸后页面 |
-
-#### configPortalEntered（进入配置门户）
-
-| 参数 | 类型 | 说明 |
-| --- | --- | --- |
-| reason | ENUM | `boot_hold / wifi_connect_failed / missing_wifi_config` |
-
-#### wifiConnectFailed（WiFi 连接失败）
-
-| 参数 | 类型 | 说明 |
-| --- | --- | --- |
-| ssid | STRING | 目标 WiFi SSID |
-| reason | INT | 直接对应 ESP WiFi 断开原因码 |
-| retryCount | INT | 本轮连接重试次数 |
-
-#### weatherRefreshFailed（天气刷新失败）
-
-| 参数 | 类型 | 说明 |
-| --- | --- | --- |
-| stage | ENUM | `request / response / parse / timeout` |
-| statusCode | INT | HTTP 状态码或内部错误码 |
-
----
-
-## 6. MQTT 通讯
-
-### 6.1 Topic 规范
-
-DeskBuddy 沿用 MQTT 通讯文档定义的 Topic 规则：
-
-| 方向 | Topic | QoS | 说明 |
-| --- | --- | --- | --- |
-| 订阅 | `pet/{deviceId}/cmd` | 1 | 下行指令 |
-| 订阅 | `pet/{deviceId}/resp` | 1 | 设备主动请求天气等业务后的响应 |
-| 发布 | `pet/{deviceId}/cmd/ack` | 1 | 指令回执 |
-| 发布 | `pet/{deviceId}/telemetry` | 0 | 遥测上报 |
-| 发布 | `pet/{deviceId}/event` | 1 | 事件上报 |
-| 发布 | `pet/{deviceId}/req` | 1 | 设备主动发起天气等业务请求 |
-
-### 6.2 DeskBuddy 专用约束
-
-- 天气数据由设备通过 `pet/{deviceId}/req` 发起 `getWeather` 请求，由服务器通过 `pet/{deviceId}/resp` 返回
-- 本地配置网页继续保留
-- WiFi SSID、WiFi 密码仍仅由本地配置网页管理
-- 天气相关配置允许通过 `setWeatherConfig` 指令远程下发
-- 设备仅保存 `city`、`latitude`、`longitude`、`timezone` 四类天气定位配置
-- 设备不再保存或使用第三方天气 API Key
-- 设备仅实现 `setEmotion`、`setBrightness`、`setWeatherConfig`、`reboot` 四类指令
-- 收到其他通用 `cmd.type` 时，统一返回 `UNSUPPORTED_TYPE`
-
-### 6.3 天气请求与响应格式
-
-设备请求：
-
-Topic：`pet/{deviceId}/req`
-
-```json
-{
-  "schemaVersion": 1,
-  "reqId": "weather-uuid",
-  "type": "getWeather",
-  "ts": 1730000000,
-  "payload": {
-    "city": "Shenzhen",
-    "latitude": 22.5431,
-    "longitude": 114.0579,
-    "timezone": "Asia/Shanghai"
-  }
-}
-```
-
-服务端响应：
-
-Topic：`pet/{deviceId}/resp`
-
-```json
-{
-  "schemaVersion": 1,
-  "reqId": "weather-uuid",
-  "type": "getWeather",
-  "ok": true,
-  "code": "DONE",
-  "message": "success",
-  "ts": 1730000001,
-  "payload": {
-    "city": "Shenzhen",
-    "timezone": "Asia/Shanghai",
-    "weatherMain": "Clouds",
-    "weatherDesc": "多云",
-    "temperature": 29.5,
-    "feelsLike": 33.2,
-    "humidity": 78,
-    "weatherForecast": {
-      "days": [
-        {
-          "date": "2026-03-28",
-          "weatherMain": "Rain",
-          "weatherDesc": "小雨",
-          "tempMin": 24.1,
-          "tempMax": 29.0,
-          "humidity": 81
-        }
-      ]
-    }
-  }
-}
-```
-
-说明：
-
-- 设备应优先使用本地已保存的 `city / latitude / longitude / timezone` 作为天气请求参数
-- 服务端负责对接第三方天气服务、管理 API Key 和结果转换
-- 设备仅消费 `weatherForecast.days` 的前 3 天用于三日预报页展示
-- 设备收到成功响应后，应刷新本地显示并在后续遥测中上报最新天气结果
-
-### 6.4 遥测上报格式
-
-DeskBuddy 遥测字段固定建议如下：
-
-```json
-{
-  "schemaVersion": 1,
-  "ts": 1730000000,
-  "rssi": -55,
-  "brightness": 80,
-  "version": "1.0.0",
-  "wifiConnected": true,
-  "configPortalActive": false,
-  "currentPage": "weather",
-  "currentMood": "happy",
-  "city": "Shenzhen",
-  "latitude": 22.5431,
-  "longitude": 114.0579,
-  "timezone": "CST-8",
-  "weatherMain": "Clouds",
-  "weatherDesc": "BROKEN CLOUDS",
-  "temperature": 29.5,
-  "feelsLike": 33.2,
-  "humidity": 78,
-  "weatherReady": true,
-  "weatherForecast": {
-    "days": [
-      {
-        "date": "2026-03-28",
-        "dayName": "周六",
-        "weatherMain": "Rain",
-        "weatherDesc": "小雨",
-        "tempMin": 24.1,
-        "tempMax": 29.0,
-        "humidity": 81
-      }
-    ]
-  }
-}
-```
-
-说明：
-
-- 不再上报 `battery`
-- 不再上报 `volume`
-- `city` 仅作为显示用位置名称，可为空
-- `latitude / longitude / timezone` 为天气请求所必需的配置状态
-- 天气字段表示最近一次服务器返回并被设备接受的天气结果
-
-### 6.5 指令下发格式
-
-```json
-{
-  "schemaVersion": 1,
-  "type": "setBrightness",
-  "reqId": "uuid",
-  "ts": 1730000000,
-  "payload": {
-    "brightness": 70
-  }
-}
-```
-
-### 6.6 指令回执格式
-
-```json
-{
-  "schemaVersion": 1,
-  "reqId": "uuid",
-  "ok": true,
-  "code": "DONE",
-  "message": "brightness updated",
-  "ts": 1730000002
-}
-```
-
-不支持指令示例：
-
-```json
-{
-  "schemaVersion": 1,
-  "reqId": "uuid",
-  "ok": false,
-  "code": "UNSUPPORTED_TYPE",
-  "message": "unsupported command for deskbuddy-v1",
-  "ts": 1730000002
-}
-```
-
-### 6.7 事件上报格式
-
-#### touch 事件示例
-
-```json
-{
-  "eventId": "touch",
-  "eventType": "info",
-  "timestamp": 1730000000000,
-  "params": {
-    "pressType": "double",
-    "durationMs": 120,
-    "pageBefore": "clock",
-    "pageAfter": "clock"
-  }
-}
-```
-
-#### wifiConnectFailed 事件示例
-
-```json
-{
-  "eventId": "wifiConnectFailed",
-  "eventType": "alert",
-  "timestamp": 1730000000000,
-  "params": {
-    "ssid": "Xiaomi",
-    "reason": 201,
-    "retryCount": 3
-  }
-}
-```
-
----
-
-## 7. 物模型 API
-
-### 7.1 产品管理
-
-```text
-POST   /api/admin/products
-GET    /api/admin/products
-GET    /api/admin/products/{productKey}
-PUT    /api/admin/products/{productKey}
-DELETE /api/admin/products/{productKey}
-```
-
-### 7.2 属性管理
-
-```text
-POST   /api/admin/products/{productKey}/properties
-PUT    /api/admin/products/{productKey}/properties/{id}
-DELETE /api/admin/products/{productKey}/properties/{id}
-```
-
-### 7.3 服务管理
-
-```text
-POST   /api/admin/products/{productKey}/services
-PUT    /api/admin/products/{productKey}/services/{id}
-DELETE /api/admin/products/{productKey}/services/{id}
-```
-
-### 7.4 事件管理
-
-```text
-POST   /api/admin/products/{productKey}/events
-PUT    /api/admin/products/{productKey}/events/{id}
-DELETE /api/admin/products/{productKey}/events/{id}
-```
-
-### 7.5 导入导出
-
-```text
-GET    /api/admin/products/{productKey}/export
-POST   /api/admin/products/{productKey}/import
-```
-
----
-
-## 8. 设备事件查询
-
-```text
-GET    /api/devices/{deviceId}/events
-GET    /api/devices/{deviceId}/events/stats
-```
-
-### 8.1 事件历史查询参数
-
-| 参数 | 类型 | 说明 |
-| --- | --- | --- |
-| eventId | string | 事件标识符（可选） |
-| eventType | string | 事件类型（可选） |
-| startTime | datetime | 开始时间（可选） |
-| endTime | datetime | 结束时间（可选） |
-| page | int | 页码（默认0） |
-| size | int | 每页大小（默认20） |
-
-### 8.2 事件统计响应示例
-
-```json
-{
-  "total": 32,
-  "byEventId": {
-    "touch": 18,
-    "configPortalEntered": 4,
-    "wifiConnectFailed": 6,
-    "weatherRefreshFailed": 4
-  },
-  "byEventType": {
-    "INFO": 22,
-    "ALERT": 10,
-    "ERROR": 0
-  }
-}
-```
-
----
-
-## 9. 设备侧实现要求
-
-### 9.1 遥测上报
-
-- 建议频率：5 秒一次
-- 必填字段：`schemaVersion`、`ts`、`version`
-- 推荐字段：`rssi`、`brightness`、`wifiConnected`、`configPortalActive`、`currentPage`、`currentMood`
-- 推荐字段：`city`、`latitude`、`longitude`、`timezone`、`weatherMain`、`weatherDesc`、`temperature`、`feelsLike`、`humidity`、`weatherReady`、`weatherForecast`
-- 天气字段表示设备最近一次成功同步的服务端天气结果
-
-### 9.2 事件上报
-
-- 事件发生时立即上报
-- `timestamp` 使用毫秒级时间戳
-- 触摸事件应区分 `short / double / long`
-- WiFi 和天气失败事件建议在关键失败点上报，便于运维诊断
-- 天气失败事件建议覆盖请求发送失败、响应超时、响应解析失败等场景
-
-### 9.3 指令处理
-
-- 幂等：缓存最近 N 个 `reqId`，重复不重复执行
-- 不支持指令：统一返回 `UNSUPPORTED_TYPE`
-- 亮度写入：允许设备内部按档位映射到物理亮度
-- `setEmotion` 必须按本文档规定完成云端枚举到本地情绪的映射
-- `setWeatherConfig` 成功后应立即持久化并用于后续天气请求
-- 设备请求天气时应通过 MQTT `req/resp` 流程向服务器获取，不再直接访问第三方天气 API
-- 设备应校验经纬度范围：纬度 `-90 ~ 90`，经度 `-180 ~ 180`
-
-### 9.4 配置策略
-
-- WiFi SSID、WiFi 密码继续由本地配置网页管理
-- 云端物模型暴露 `city`、`latitude`、`longitude`、`timezone` 等配置状态
-- 云端允许通过 `setWeatherConfig` 修改天气相关配置
-- 不提供远程修改 WiFi SSID 或 WiFi 密码的服务定义
-
-### 9.5 回执 code 枚举
-
-| code | 说明 |
-| --- | --- |
-| DONE | 成功执行 |
-| BAD_PAYLOAD | 参数缺失或非法 |
-| DUPLICATE | 重复 reqId |
-| BUSY | 设备忙 |
-| INTERNAL_ERROR | 设备内部异常 |
-| UNSUPPORTED_TYPE | 当前产品不支持该指令 |
-
----
-
-## 10. 与 MQTT 通讯文档的对应关系
-
-为避免实施歧义，DeskBuddy 与 MQTT 文档的关系明确如下：
-
-- 协议通道、Topic、QoS、鉴权方式完全复用 [MQTT通讯文档.md](/c:/Users/LiChennan/esp/deskpet/deskpetv1/doc/MQTT通讯文档.md)
-- 本文档只定义 `deskbuddy-v1` 在该协议上的**能力子集**
-- MQTT 文档中的通用能力并不自动等于 `deskbuddy-v1` 必须实现
-- 本产品启用 MQTT 文档中的天气 `req/resp` 流程，设备侧不再直接访问第三方天气 API
+Topic、ACK 双阶段、幂等容量和测试入口见 [MQTT 固件对接](MQTT通讯文档.md)。本地构建与离线回归不替代实机、平台导入和网关联调。

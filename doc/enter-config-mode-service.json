@@ -1,0 +1,14 @@
+{
+  "identifier": "enterConfigMode",
+  "name": "进入配网模式",
+  "direction": "CLOUD_TO_DEVICE",
+  "callType": "async",
+  "inputParams": [],
+  "outputParams": [],
+  "description": "设备保存一次性配网请求并延迟重启，开启 DeskBuddy-Setup 热点。保留已有 Wi-Fi、位置和出厂身份；OTA 执行中返回 BUSY。DONE 表示请求已保存并安排重启，不代表手机已完成配网。",
+  "riskLevel": 1,
+  "requireConfirm": false,
+  "deprecated": false,
+  "sortOrder": 30,
+  "riskDescription": "进入配网会中断当前联网，设备暂时离线。"
+}

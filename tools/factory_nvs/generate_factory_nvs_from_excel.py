@@ -12,12 +12,14 @@ EXPECTED_HEADERS = ("授权码", "设备SN", "设备密钥", "产品标识")
 
 
 def parse_args():
+    """解析出厂 NVS 生成参数，MQTT 默认使用正式 TLS 端口。"""
     parser = argparse.ArgumentParser(description="从 Excel 生成每台设备的 factory_nvs.bin")
     parser.add_argument("--excel", required=True, help="授权码 Excel 文件路径")
     parser.add_argument("--mqtt-host", required=True, help="MQTT Broker 地址")
-    parser.add_argument("--mqtt-port", type=int, default=1883, help="MQTT Broker 端口")
-    parser.add_argument("--product-key", default="deskbuddy-v1", help="只导出指定产品标识，默认 deskbuddy-v1")
+    parser.add_argument("--mqtt-port", type=int, default=8883, help="MQTT TLS Broker 端口，默认 8883")
+    parser.add_argument("--product-key", default="CBDBTHKJHOJH", help="只导出指定产品标识，默认 CBDBTHKJHOJH")
     parser.add_argument("--idf-path", default=os.environ.get("IDF_PATH", ""), help="ESP-IDF 根目录，可选")
+    parser.add_argument("--nvs-python", default=sys.executable, help="运行 nvs_partition_gen.py 的 Python，可选")
     parser.add_argument("--size", default="0x2000", help="factory_nvs 分区大小，默认 0x2000")
     parser.add_argument("--output-dir", default="tools/factory_nvs/output", help="输出目录")
     return parser.parse_args()
@@ -76,10 +78,20 @@ def write_csv(csv_path: Path, mqtt_host: str, mqtt_port: int, row: dict):
         writer.writerow(["product_key", "data", "string", row["product_key"]])
 
 
-def build_bin(generator: Path, csv_path: Path, bin_path: Path, size: str):
+def build_bin(generator: Path, nvs_python: str, csv_path: Path, bin_path: Path, size: str):
+    """生成并补齐指定大小的出厂分区，避免 USB 重烧时残留上台设备的 NVS 页。"""
+    partition_size = int(size, 0)
+    if partition_size <= 0 or partition_size % 0x1000 != 0:
+        raise ValueError("factory_nvs 大小必须是正数且按 0x1000 页对齐")
     bin_path.parent.mkdir(parents=True, exist_ok=True)
-    command = [sys.executable, str(generator), "generate", str(csv_path), str(bin_path), size]
+    command = [nvs_python, str(generator), "generate", str(csv_path), str(bin_path), size]
     subprocess.run(command, check=True)
+    binary = bin_path.read_bytes()
+    if not binary or len(binary) % 0x1000 != 0 or len(binary) > partition_size:
+        raise ValueError("生成的 NVS 数据未按页对齐或超出出厂分区容量")
+    # 新版 SDK 的只读 NVS 仅输出已用页；补齐擦除态可确保整个专用分区被重新写入。
+    if len(binary) < partition_size:
+        bin_path.write_bytes(binary + b"\xff" * (partition_size - len(binary)))
 
 
 def main():
@@ -103,7 +115,7 @@ def main():
         csv_path = csv_dir / f"{device_id}.csv"
         bin_path = bin_dir / f"{device_id}.bin"
         write_csv(csv_path, args.mqtt_host, args.mqtt_port, row)
-        build_bin(generator, csv_path, bin_path, args.size)
+        build_bin(generator, args.nvs_python, csv_path, bin_path, args.size)
         generated += 1
         print(f"[OK] {device_id} -> {bin_path}")
 

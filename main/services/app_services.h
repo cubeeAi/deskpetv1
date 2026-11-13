@@ -18,7 +18,13 @@ bool sync_time();
 bool local_time_ready(struct tm *out_time);
 bool connect_station(const DeviceConfig &config);
 void start_mqtt();
+// 在主循环业务 worker 中串行处理命令、响应及连接变化，避免 MQTT 回调修改显示状态。
+void poll_mqtt_work();
 void start_config_portal(const char *reason);
+// 读取并清除一次性开机配网标记，不删除 Wi-Fi、位置或出厂凭据。
+ConfigModeRequest consume_config_mode_request();
+// 保存触摸或远程服务的一次性配网请求并安排重启；OTA 忙返回 INVALID_STATE，存储失败不重启。
+esp_err_t request_config_mode_on_restart(ConfigModeRequest source);
 void update_weather();
 void poll_weather_request_timeout();
 void maybe_restart();

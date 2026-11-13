@@ -1,753 +1,1314 @@
 {
-  "id": "2",
-  "productKey": "deskbuddy-v1",
+  "productKey": "CBDBTHKJHOJH",
   "productName": "DeskBuddy 显示型桌宠",
-  "description": "基于 ESP32 的显示型桌宠，支持亮度调节、情绪切换、本地天气展示、配置网页与 MQTT 接入",
-  "icon": null,
-  "iconKey": null,
+  "description": "基于 ESP32-C3、128×64 OLED 与触摸输入的显示型桌宠，支持表情、时钟、天气、未来预报、天气主题、亮度调节和本地配置门户。",
   "status": "ACTIVE",
   "properties": [
     {
-      "id": "1",
       "identifier": "rssi",
-      "name": "信号强度",
+      "name": "Wi-Fi 信号强度",
       "dataType": "int",
+      "required": false,
       "specs": {
-        "max": 0,
-        "min": -100,
         "unit": "dBm"
       },
+      "description": "设备当前 Wi-Fi RSSI。未连接或读取失败时的值以固件约定为准；此快照不能代替平台在线状态。",
       "accessMode": "r",
-      "required": false,
-      "description": "WiFi 信号强度",
-      "sortOrder": 1
-    },
-    {
-      "id": "2",
-      "identifier": "version",
-      "name": "固件版本",
-      "dataType": "string",
-      "specs": {
-        "maxLength": 32
-      },
-      "accessMode": "r",
-      "required": false,
-      "description": "当前固件版本号",
-      "sortOrder": 2
-    },
-    {
-      "id": "3",
-      "identifier": "wifiConnected",
-      "name": "WiFi 连接状态",
-      "dataType": "bool",
-      "specs": {},
-      "accessMode": "r",
-      "required": false,
-      "description": "是否已连接外部 WiFi",
-      "sortOrder": 3
-    },
-    {
-      "id": "4",
-      "identifier": "configPortalActive",
-      "name": "配置门户状态",
-      "dataType": "bool",
-      "specs": {},
-      "accessMode": "r",
-      "required": false,
-      "description": "是否处于本地配置网页模式",
-      "sortOrder": 4
-    },
-    {
-      "id": "6",
-      "identifier": "brightness",
-      "name": "屏幕亮度",
-      "dataType": "int",
-      "specs": {
-        "max": 100,
-        "min": 0,
-        "unit": "%"
-      },
-      "accessMode": "rw",
-      "required": false,
-      "description": "屏幕亮度设置",
-      "sortOrder": 6
-    },
-    {
-      "id": "7",
-      "identifier": "currentPage",
-      "name": "当前页面",
-      "dataType": "enum",
-      "specs": {
-        "values": [
-          {
-            "name": "表情页",
-            "value": "emo"
-          },
-          {
-            "name": "时钟页",
-            "value": "clock"
-          },
-          {
-            "name": "天气页",
-            "value": "weather"
-          },
-          {
-            "name": "世界时钟页",
-            "value": "worldClock"
-          },
-          {
-            "name": "天气预报页",
-            "value": "forecast"
-          }
-        ]
-      },
-      "accessMode": "r",
-      "required": false,
-      "description": "当前显示页面",
-      "sortOrder": 7
-    },
-    {
-      "id": "8",
-      "identifier": "currentMood",
-      "name": "当前情绪",
-      "dataType": "enum",
-      "specs": {
-        "values": [
-          {
-            "name": "普通",
-            "value": "normal"
-          },
-          {
-            "name": "开心",
-            "value": "happy"
-          },
-          {
-            "name": "伤心",
-            "value": "sad"
-          },
-          {
-            "name": "生气",
-            "value": "angry"
-          },
-          {
-            "name": "困倦",
-            "value": "sleepy"
-          },
-          {
-            "name": "兴奋",
-            "value": "excited"
-          },
-          {
-            "name": "喜爱",
-            "value": "love"
-          },
-          {
-            "name": "惊讶",
-            "value": "surprised"
-          },
-          {
-            "name": "疑惑",
-            "value": "suspicious"
-          }
-        ]
-      },
-      "accessMode": "r",
-      "required": false,
-      "description": "当前表情情绪",
-      "sortOrder": 8
-    },
-    {
-      "id": "9",
-      "identifier": "city",
-      "name": "位置名称",
-      "dataType": "string",
-      "specs": {
-        "maxLength": 64
-      },
-      "accessMode": "r",
-      "required": false,
-      "description": "本地显示使用的位置名称，可为空",
-      "sortOrder": 9
-    },
-    {
-      "id": "10",
-      "identifier": "latitude",
-      "name": "纬度",
-      "dataType": "float",
-      "specs": {
-        "max": 90,
-        "min": -90
-      },
-      "accessMode": "r",
-      "required": false,
-      "description": "天气请求使用的纬度",
+      "riskLevel": 0,
+      "requireConfirm": false,
       "sortOrder": 10
     },
     {
-      "id": "11",
-      "identifier": "longitude",
-      "name": "经度",
-      "dataType": "float",
-      "specs": {
-        "max": 180,
-        "min": -180
-      },
-      "accessMode": "r",
+      "identifier": "wifiConnected",
+      "name": "Wi-Fi 连接状态",
+      "dataType": "bool",
       "required": false,
-      "description": "天气请求使用的经度",
-      "sortOrder": 11
+      "specs": {},
+      "description": "遥测发布时是否连接外部 Wi-Fi。断网期间无法即时上报 false，应结合平台连接状态判断是否在线。",
+      "accessMode": "r",
+      "riskLevel": 0,
+      "requireConfirm": false,
+      "sortOrder": 30
     },
     {
-      "id": "12",
-      "identifier": "timezone",
-      "name": "时区",
-      "dataType": "string",
-      "specs": {
-        "maxLength": 64
-      },
-      "accessMode": "r",
+      "identifier": "configPortalActive",
+      "name": "本地配置门户状态",
+      "dataType": "bool",
       "required": false,
-      "description": "设备当前时区",
-      "sortOrder": 12
+      "specs": {},
+      "description": "设备本地配置网页是否运行；Wi-Fi 配置仍由本地门户管理。",
+      "accessMode": "r",
+      "riskLevel": 0,
+      "requireConfirm": false,
+      "sortOrder": 40
     },
     {
-      "id": "13",
-      "identifier": "weatherMain",
-      "name": "天气主状态",
-      "dataType": "string",
-      "specs": {
-        "maxLength": 32
-      },
-      "accessMode": "r",
-      "required": false,
-      "description": "天气主状态，例如 Clear、Clouds、Rain",
-      "sortOrder": 13
-    },
-    {
-      "id": "14",
-      "identifier": "weatherDesc",
-      "name": "天气描述",
-      "dataType": "string",
-      "specs": {
-        "maxLength": 64
-      },
-      "accessMode": "r",
-      "required": false,
-      "description": "天气描述文本",
-      "sortOrder": 14
-    },
-    {
-      "id": "15",
-      "identifier": "temperature",
-      "name": "当前温度",
-      "dataType": "float",
-      "specs": {
-        "max": 80,
-        "min": -50,
-        "unit": "°C"
-      },
-      "accessMode": "r",
-      "required": false,
-      "description": "当前温度",
-      "sortOrder": 15
-    },
-    {
-      "id": "16",
-      "identifier": "feelsLike",
-      "name": "体感温度",
-      "dataType": "float",
-      "specs": {
-        "max": 80,
-        "min": -50,
-        "unit": "°C"
-      },
-      "accessMode": "r",
-      "required": false,
-      "description": "体感温度",
-      "sortOrder": 16
-    },
-    {
-      "id": "17",
-      "identifier": "humidity",
-      "name": "湿度",
+      "identifier": "brightness",
+      "name": "屏幕亮度",
       "dataType": "int",
+      "required": false,
       "specs": {
-        "max": 100,
         "min": 0,
+        "max": 100,
         "unit": "%"
       },
-      "accessMode": "r",
-      "required": false,
-      "description": "当前湿度",
-      "sortOrder": 17
+      "description": "目标与实际屏幕亮度统一使用此属性，范围 0 至 100，允许固件按档位映射。通过 writeProperty 写入，执行成功后由设备上报实际值。",
+      "accessMode": "rw",
+      "riskLevel": 0,
+      "requireConfirm": false,
+      "sortOrder": 50
     },
     {
-      "id": "18",
-      "identifier": "weatherReady",
-      "name": "天气数据可用",
-      "dataType": "bool",
-      "specs": {},
-      "accessMode": "r",
-      "required": false,
-      "description": "是否已成功获取当前天气",
-      "sortOrder": 18
-    },
-    {
-      "id": "19",
-      "identifier": "weatherForecast",
-      "name": "未来三天天气预报",
-      "dataType": "object",
-      "specs": {},
-      "accessMode": "r",
-      "required": false,
-      "description": "对象结构，格式为 {\"days\":[...]}",
-      "sortOrder": 19
-    },
-    {
-      "id": "20",
-      "identifier": "weatherTheme",
-      "name": "天气页主题",
+      "identifier": "currentPage",
+      "name": "当前页面",
       "dataType": "enum",
+      "required": false,
       "specs": {
+        "enumItems": [
+          {
+            "value": "emo",
+            "label": "表情页"
+          },
+          {
+            "value": "clock",
+            "label": "时钟页"
+          },
+          {
+            "value": "weather",
+            "label": "天气页"
+          },
+          {
+            "value": "worldClock",
+            "label": "世界时钟页"
+          },
+          {
+            "value": "forecast",
+            "label": "天气预报页"
+          }
+        ],
         "values": [
           {
-            "name": "经典",
-            "value": "classic"
+            "value": "emo",
+            "name": "表情页"
           },
           {
-            "name": "紧凑",
-            "value": "compact"
+            "value": "clock",
+            "name": "时钟页"
           },
           {
-            "name": "居中",
-            "value": "centered"
+            "value": "weather",
+            "name": "天气页"
           },
           {
-            "name": "仪表盘",
-            "value": "dashboard"
+            "value": "worldClock",
+            "name": "世界时钟页"
           },
           {
-            "name": "杂志",
-            "value": "magazine"
+            "value": "forecast",
+            "name": "天气预报页"
           }
         ]
       },
+      "description": "页面控制和实际状态统一使用此属性。通过 writeProperty 写入页面枚举值，执行成功后补发遥测；读写使用同一枚举。",
       "accessMode": "rw",
+      "riskLevel": 0,
+      "requireConfirm": false,
+      "sortOrder": 60
+    },
+    {
+      "identifier": "currentMood",
+      "name": "当前情绪",
+      "dataType": "enum",
       "required": false,
-      "description": "当前天气页布局主题",
-      "sortOrder": 20
+      "specs": {
+        "enumItems": [
+          {
+            "value": "normal",
+            "label": "普通"
+          },
+          {
+            "value": "happy",
+            "label": "开心"
+          },
+          {
+            "value": "sad",
+            "label": "伤心"
+          },
+          {
+            "value": "angry",
+            "label": "生气"
+          },
+          {
+            "value": "sleepy",
+            "label": "困倦"
+          },
+          {
+            "value": "excited",
+            "label": "兴奋"
+          },
+          {
+            "value": "love",
+            "label": "喜爱"
+          },
+          {
+            "value": "surprised",
+            "label": "惊讶"
+          },
+          {
+            "value": "suspicious",
+            "label": "疑惑"
+          },
+          {
+            "value": "random",
+            "label": "随心"
+          }
+        ],
+        "values": [
+          {
+            "value": "normal",
+            "name": "普通"
+          },
+          {
+            "value": "happy",
+            "name": "开心"
+          },
+          {
+            "value": "sad",
+            "name": "伤心"
+          },
+          {
+            "value": "angry",
+            "name": "生气"
+          },
+          {
+            "value": "sleepy",
+            "name": "困倦"
+          },
+          {
+            "value": "excited",
+            "name": "兴奋"
+          },
+          {
+            "value": "love",
+            "name": "喜爱"
+          },
+          {
+            "value": "surprised",
+            "name": "惊讶"
+          },
+          {
+            "value": "suspicious",
+            "name": "疑惑"
+          },
+          {
+            "value": "random",
+            "name": "随心"
+          }
+        ]
+      },
+      "description": "通过 writeProperty 写入情绪或随心模式，读写均使用 normal、happy、sad、angry、sleepy、excited、love、surprised、suspicious、random，不再使用旧服务的 idle、confused 别名。random 表示随心模式，由设备自行随机展示九种固定表情；模式生效后遥测保持上报 random，不随实际抽中的表情改变。写入固定表情值退出随心模式，执行成功后上报对应值。固件应支持全部声明值。",
+      "accessMode": "rw",
+      "riskLevel": 0,
+      "requireConfirm": false,
+      "sortOrder": 70
+    },
+    {
+      "identifier": "weatherTheme",
+      "name": "天气主题",
+      "dataType": "enum",
+      "required": false,
+      "specs": {
+        "enumItems": [
+          {
+            "value": "classic",
+            "label": "经典天气"
+          },
+          {
+            "value": "compact",
+            "label": "紧凑天气"
+          },
+          {
+            "value": "centered",
+            "label": "居中现代"
+          },
+          {
+            "value": "dashboard",
+            "label": "仪表面板"
+          },
+          {
+            "value": "magazine",
+            "label": "杂志大字"
+          }
+        ],
+        "values": [
+          {
+            "value": "classic",
+            "name": "经典天气"
+          },
+          {
+            "value": "compact",
+            "name": "紧凑天气"
+          },
+          {
+            "value": "centered",
+            "name": "居中现代"
+          },
+          {
+            "value": "dashboard",
+            "name": "仪表面板"
+          },
+          {
+            "value": "magazine",
+            "name": "杂志大字"
+          }
+        ]
+      },
+      "description": "设备天气页布局主题，读写使用同一枚举。通过 writeProperty 写入，固件成功保存本地配置后上报 weatherTheme 并返回 DONE；保存失败保留原配置并返回失败。初始配置默认 classic，应用主题不自动切换页面，也不改变天气预报页。",
+      "accessMode": "rw",
+      "riskLevel": 0,
+      "requireConfirm": false,
+      "sortOrder": 80
+    },
+    {
+      "identifier": "location",
+      "name": "位置配置",
+      "dataType": "object",
+      "required": false,
+      "specs": {
+        "children": [
+          {
+            "identifier": "city",
+            "name": "位置名称",
+            "dataType": "string",
+            "required": false,
+            "specs": {
+              "maxLength": 64
+            },
+            "description": "仅作位置显示名称，可为空；省略时按空名称保存，不继承上次名称。"
+          },
+          {
+            "identifier": "latitude",
+            "name": "纬度",
+            "dataType": "float",
+            "required": true,
+            "specs": {
+              "min": -90,
+              "max": 90,
+              "unit": "°"
+            },
+            "description": "纬度，必须为 JSON 数字，范围 -90 至 90；0 为合法值。"
+          },
+          {
+            "identifier": "longitude",
+            "name": "经度",
+            "dataType": "float",
+            "required": true,
+            "specs": {
+              "min": -180,
+              "max": 180,
+              "unit": "°"
+            },
+            "description": "经度，必须为 JSON 数字，范围 -180 至 180；0 为合法值。"
+          },
+          {
+            "identifier": "timezone",
+            "name": "时区",
+            "dataType": "string",
+            "required": true,
+            "specs": {
+              "maxLength": 64
+            },
+            "description": "必须为非空 IANA 时区，例如 Asia/Shanghai；具体时区合法性由固件校验。"
+          }
+        ]
+      },
+      "description": "天气定位和显示时区统一配置。通过 writeProperty 完整替换整个对象，latitude、longitude、timezone 必须同时提供，city 可为空或省略；不支持局部合并或子字段独立写入。设备校验后一次持久化并应用完整配置，将 weatherReady 置为 false，再请求新位置天气。",
+      "accessMode": "rw",
+      "riskLevel": 1,
+      "riskDescription": "更改位置或时区会影响天气请求和设备显示时间。",
+      "requireConfirm": false,
+      "sortOrder": 100
+    },
+    {
+      "identifier": "weatherMain",
+      "name": "天气主状态",
+      "dataType": "string",
+      "required": false,
+      "specs": {
+        "maxLength": 64
+      },
+      "description": "当前 location 对应、最近一次设备接受的服务端天气主状态，例如 Clear、Clouds、Rain。",
+      "accessMode": "r",
+      "riskLevel": 0,
+      "requireConfirm": false,
+      "sortOrder": 200
+    },
+    {
+      "identifier": "weatherDesc",
+      "name": "天气描述",
+      "dataType": "string",
+      "required": false,
+      "specs": {
+        "maxLength": 256
+      },
+      "description": "当前 location 对应、最近一次设备接受的服务端天气描述。",
+      "accessMode": "r",
+      "riskLevel": 0,
+      "requireConfirm": false,
+      "sortOrder": 210
+    },
+    {
+      "identifier": "temperature",
+      "name": "当前温度",
+      "dataType": "float",
+      "required": false,
+      "specs": {
+        "unit": "°C"
+      },
+      "description": "当前 location 对应、最近一次设备接受的当前气温。服务端需使用 metric 单位配置。",
+      "accessMode": "r",
+      "riskLevel": 0,
+      "requireConfirm": false,
+      "sortOrder": 220
+    },
+    {
+      "identifier": "feelsLike",
+      "name": "体感温度",
+      "dataType": "float",
+      "required": false,
+      "specs": {
+        "unit": "°C"
+      },
+      "description": "当前 location 对应、最近一次设备接受的体感温度。服务端需使用 metric 单位配置。",
+      "accessMode": "r",
+      "riskLevel": 0,
+      "requireConfirm": false,
+      "sortOrder": 230
+    },
+    {
+      "identifier": "humidity",
+      "name": "湿度",
+      "dataType": "int",
+      "required": false,
+      "specs": {
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      },
+      "description": "当前 location 对应、最近一次设备接受的当前相对湿度。",
+      "accessMode": "r",
+      "riskLevel": 0,
+      "requireConfirm": false,
+      "sortOrder": 240
+    },
+    {
+      "identifier": "weatherForecast",
+      "name": "未来天气预报",
+      "dataType": "object",
+      "required": false,
+      "specs": {
+        "children": [
+          {
+            "identifier": "days",
+            "name": "未来预报列表",
+            "dataType": "array",
+            "required": true,
+            "specs": {
+              "minCount": 0,
+              "maxCount": 3,
+              "elementType": "object",
+              "element": {
+                "identifier": "day",
+                "name": "单日预报",
+                "dataType": "object",
+                "required": false,
+                "specs": {
+                  "children": [
+                    {
+                      "identifier": "date",
+                      "name": "预报日期",
+                      "dataType": "string",
+                      "required": true,
+                      "specs": {
+                        "maxLength": 10
+                      },
+                      "description": "按天气响应时区生成的 YYYY-MM-DD 日期。"
+                    },
+                    {
+                      "identifier": "weatherMain",
+                      "name": "天气主状态",
+                      "dataType": "string",
+                      "required": true,
+                      "specs": {
+                        "maxLength": 64
+                      }
+                    },
+                    {
+                      "identifier": "weatherDesc",
+                      "name": "天气描述",
+                      "dataType": "string",
+                      "required": true,
+                      "specs": {
+                        "maxLength": 256
+                      }
+                    },
+                    {
+                      "identifier": "tempMin",
+                      "name": "最低温度",
+                      "dataType": "float",
+                      "required": true,
+                      "specs": {
+                        "unit": "°C"
+                      }
+                    },
+                    {
+                      "identifier": "tempMax",
+                      "name": "最高温度",
+                      "dataType": "float",
+                      "required": true,
+                      "specs": {
+                        "unit": "°C"
+                      }
+                    },
+                    {
+                      "identifier": "humidity",
+                      "name": "湿度",
+                      "dataType": "int",
+                      "required": true,
+                      "specs": {
+                        "min": 0,
+                        "max": 100,
+                        "unit": "%"
+                      }
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "默认最多三天，不含当天；上游数据不足时允许少于三天或为空。"
+          }
+        ]
+      },
+      "description": "当前 location 对应、设备最近一次接受的未来天气预报，不含当天。默认最多三天，数据不足可少于三天或为空；服务端 forecast-days 大于 3 时应同步调整此规格和固件显示。",
+      "accessMode": "r",
+      "riskLevel": 0,
+      "requireConfirm": false,
+      "sortOrder": 250
+    },
+    {
+      "identifier": "weatherReady",
+      "name": "天气数据可用",
+      "dataType": "bool",
+      "required": false,
+      "specs": {},
+      "description": "由设备报告当前 location 对应的天气是否可用于显示。位置变更后置为 false，新的位置天气获取并接受后才可置为 true；刷新失败和过期的失效策略由固件约定，true 不自动证明数据仍在有效期内。",
+      "accessMode": "r",
+      "riskLevel": 0,
+      "requireConfirm": false,
+      "sortOrder": 260
+    },
+    {
+      "identifier": "versionInfo",
+      "name": "版本信息",
+      "dataType": "object",
+      "required": true,
+      "specs": {
+        "children": [
+          {
+            "identifier": "schemaVersion",
+            "name": "版本结构版本",
+            "dataType": "int",
+            "required": true,
+            "specs": {
+              "min": 1,
+              "max": 1
+            }
+          },
+          {
+            "identifier": "hardware",
+            "name": "硬件信息",
+            "dataType": "object",
+            "required": true,
+            "specs": {
+              "children": [
+                {
+                  "identifier": "model",
+                  "name": "硬件型号",
+                  "dataType": "string",
+                  "required": true,
+                  "specs": {
+                    "maxLength": 100
+                  }
+                },
+                {
+                  "identifier": "revision",
+                  "name": "硬件修订",
+                  "dataType": "string",
+                  "required": false,
+                  "specs": {
+                    "maxLength": 100
+                  }
+                },
+                {
+                  "identifier": "chipModel",
+                  "name": "芯片型号",
+                  "dataType": "string",
+                  "required": false,
+                  "specs": {
+                    "maxLength": 100
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "identifier": "boot",
+            "name": "启动信息",
+            "dataType": "object",
+            "required": true,
+            "specs": {
+              "children": [
+                {
+                  "identifier": "bootId",
+                  "name": "本次启动标识",
+                  "dataType": "string",
+                  "required": true,
+                  "specs": {
+                    "maxLength": 100
+                  }
+                },
+                {
+                  "identifier": "bootReason",
+                  "name": "启动原因",
+                  "dataType": "string",
+                  "required": false,
+                  "specs": {
+                    "maxLength": 100
+                  }
+                },
+                {
+                  "identifier": "appSlot",
+                  "name": "当前应用槽位",
+                  "dataType": "string",
+                  "required": false,
+                  "specs": {
+                    "maxLength": 20
+                  }
+                },
+                {
+                  "identifier": "secureBoot",
+                  "name": "安全启动状态",
+                  "dataType": "bool",
+                  "required": false,
+                  "specs": {}
+                }
+              ]
+            }
+          },
+          {
+            "identifier": "modules",
+            "name": "已安装模块",
+            "dataType": "array",
+            "required": true,
+            "specs": {
+              "minCount": 1,
+              "maxCount": 64,
+              "elementType": "object",
+              "element": {
+                "identifier": "module",
+                "name": "模块信息",
+                "dataType": "object",
+                "required": false,
+                "specs": {
+                  "children": [
+                    {
+                      "identifier": "moduleCode",
+                      "name": "模块编码",
+                      "dataType": "string",
+                      "required": true,
+                      "specs": {
+                        "maxLength": 50
+                      }
+                    },
+                    {
+                      "identifier": "artifactType",
+                      "name": "资产类型",
+                      "dataType": "enum",
+                      "required": true,
+                      "specs": {
+                        "enumItems": [
+                          {
+                            "value": "FIRMWARE",
+                            "label": "固件"
+                          },
+                          {
+                            "value": "MODEL",
+                            "label": "模型"
+                          },
+                          {
+                            "value": "RESOURCE",
+                            "label": "资源"
+                          },
+                          {
+                            "value": "CONFIG",
+                            "label": "配置"
+                          },
+                          {
+                            "value": "FACTORY_IMAGE",
+                            "label": "工厂镜像"
+                          },
+                          {
+                            "value": "CREDENTIAL",
+                            "label": "凭据"
+                          }
+                        ],
+                        "values": [
+                          {
+                            "value": "FIRMWARE",
+                            "name": "固件"
+                          },
+                          {
+                            "value": "MODEL",
+                            "name": "模型"
+                          },
+                          {
+                            "value": "RESOURCE",
+                            "name": "资源"
+                          },
+                          {
+                            "value": "CONFIG",
+                            "name": "配置"
+                          },
+                          {
+                            "value": "FACTORY_IMAGE",
+                            "name": "工厂镜像"
+                          },
+                          {
+                            "value": "CREDENTIAL",
+                            "name": "凭据"
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "identifier": "version",
+                      "name": "生效版本",
+                      "dataType": "string",
+                      "required": true,
+                      "specs": {
+                        "maxLength": 100
+                      }
+                    },
+                    {
+                      "identifier": "buildId",
+                      "name": "构建标识",
+                      "dataType": "string",
+                      "required": false,
+                      "specs": {
+                        "maxLength": 100
+                      }
+                    },
+                    {
+                      "identifier": "sha256",
+                      "name": "模块包摘要",
+                      "dataType": "string",
+                      "required": false,
+                      "specs": {
+                        "maxLength": 64
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "identifier": "reportedAt",
+            "name": "快照生成时间",
+            "dataType": "string",
+            "required": true,
+            "specs": {
+              "maxLength": 64
+            }
+          }
+        ]
+      },
+      "description": "设备完整硬件、启动和模块版本快照，供 OTA 判断。首次联网、启动、OTA 前后、回滚和模块变化时上报；严格解析器额外校验未知字段、SemVer、摘要、模块唯一性和时间窗口。",
+      "accessMode": "r",
+      "riskLevel": 0,
+      "requireConfirm": false,
+      "sortOrder": 900
     }
   ],
   "services": [
     {
-      "id": "1",
-      "identifier": "setEmotion",
-      "name": "设置情绪",
-      "callType": "async",
-      "inputParams": [
-        {
-          "name": "情绪",
-          "specs": {
-            "values": [
-              {
-                "name": "待机",
-                "value": "idle"
-              },
-              {
-                "name": "开心",
-                "value": "happy"
-              },
-              {
-                "name": "伤心",
-                "value": "sad"
-              },
-              {
-                "name": "生气",
-                "value": "angry"
-              },
-              {
-                "name": "困倦",
-                "value": "sleepy"
-              },
-              {
-                "name": "兴奋",
-                "value": "excited"
-              },
-              {
-                "name": "困惑",
-                "value": "confused"
-              }
-            ]
-          },
-          "dataType": "enum",
-          "identifier": "emotion"
-        }
-      ],
-      "outputParams": [],
-      "description": "设置当前显示情绪",
-      "sortOrder": 1
-    },
-    {
-      "id": "2",
-      "identifier": "setBrightness",
-      "name": "设置亮度",
-      "callType": "async",
-      "inputParams": [
-        {
-          "name": "亮度",
-          "specs": {
-            "max": 100,
-            "min": 0,
-            "unit": "%"
-          },
-          "dataType": "int",
-          "identifier": "brightness"
-        }
-      ],
-      "outputParams": [],
-      "description": "设置屏幕亮度",
-      "sortOrder": 2
-    },
-    {
-      "id": "3",
-      "identifier": "setPage",
-      "name": "切换页面",
-      "callType": "async",
-      "inputParams": [
-        {
-          "name": "页面",
-          "specs": {
-            "values": [
-              {
-                "name": "表情页",
-                "value": "emo"
-              },
-              {
-                "name": "时钟页",
-                "value": "clock"
-              },
-              {
-                "name": "天气页",
-                "value": "weather"
-              },
-              {
-                "name": "世界时钟页",
-                "value": "worldClock"
-              },
-              {
-                "name": "天气预报页",
-                "value": "forecast"
-              }
-            ]
-          },
-          "dataType": "enum",
-          "identifier": "page"
-        }
-      ],
-      "outputParams": [],
-      "description": "切换到指定页面",
-      "sortOrder": 3
-    },
-    {
-      "id": "4",
-      "identifier": "setWeatherConfig",
-      "name": "设置天气配置",
-      "callType": "async",
-      "inputParams": [
-        {
-          "name": "位置名称",
-          "specs": {
-            "maxLength": 64
-          },
-          "dataType": "string",
-          "identifier": "city"
-        },
-        {
-          "name": "纬度",
-          "specs": {
-            "max": 90,
-            "min": -90
-          },
-          "dataType": "float",
-          "identifier": "latitude"
-        },
-        {
-          "name": "经度",
-          "specs": {
-            "max": 180,
-            "min": -180
-          },
-          "dataType": "float",
-          "identifier": "longitude"
-        },
-        {
-          "name": "时区",
-          "specs": {
-            "maxLength": 64
-          },
-          "dataType": "string",
-          "identifier": "timezone"
-        }
-      ],
-      "outputParams": [],
-      "description": "更新天气相关配置并立即生效",
-      "sortOrder": 4
-    },
-    {
-      "id": "5",
-      "identifier": "setWeatherTheme",
-      "name": "设置天气主题",
-      "callType": "async",
-      "inputParams": [
-        {
-          "name": "天气主题",
-          "specs": {
-            "values": [
-              {
-                "name": "经典",
-                "value": "classic"
-              },
-              {
-                "name": "紧凑",
-                "value": "compact"
-              },
-              {
-                "name": "居中",
-                "value": "centered"
-              },
-              {
-                "name": "仪表盘",
-                "value": "dashboard"
-              },
-              {
-                "name": "杂志",
-                "value": "magazine"
-              }
-            ]
-          },
-          "dataType": "enum",
-          "identifier": "theme"
-        }
-      ],
-      "outputParams": [],
-      "description": "切换天气页主题并立即生效",
-      "sortOrder": 5
-    },
-    {
-      "id": "6",
       "identifier": "reboot",
       "name": "重启设备",
+      "direction": "CLOUD_TO_DEVICE",
       "callType": "async",
       "inputParams": [],
       "outputParams": [],
-      "description": "重启设备",
-      "sortOrder": 99
+      "description": "云端调用设备安排重启，使用 cmd/cmd/ack。完成回执不证明已重新联网；以平台在线状态、新 bootId 和设备遥测确认重启结果。",
+      "riskLevel": 1,
+      "requireConfirm": true,
+      "deprecated": false,
+      "sortOrder": 10,
+      "riskDescription": "重启会中断设备显示和联网，导致短时离线。",
+      "confirmText": "确认重启 DeskBuddy？设备将短时离线。"
+    },
+    {
+      "identifier": "getWeather",
+      "name": "获取天气",
+      "direction": "DEVICE_TO_CLOUD",
+      "callType": "async",
+      "inputParams": [
+        {
+          "identifier": "city",
+          "name": "位置名称",
+          "dataType": "string",
+          "required": false,
+          "specs": {
+            "maxLength": 64
+          },
+          "description": "请求的位置显示名称，可为空或省略；省略时按空名称查询，不修改设备位置配置。"
+        },
+        {
+          "identifier": "latitude",
+          "name": "纬度",
+          "dataType": "float",
+          "required": true,
+          "specs": {
+            "min": -90,
+            "max": 90,
+            "unit": "°"
+          },
+          "description": "纬度，必须为 JSON 数字，范围 -90 至 90；0 为合法值。"
+        },
+        {
+          "identifier": "longitude",
+          "name": "经度",
+          "dataType": "float",
+          "required": true,
+          "specs": {
+            "min": -180,
+            "max": 180,
+            "unit": "°"
+          },
+          "description": "经度，必须为 JSON 数字，范围 -180 至 180；0 为合法值。"
+        },
+        {
+          "identifier": "timezone",
+          "name": "时区",
+          "dataType": "string",
+          "required": true,
+          "specs": {
+            "maxLength": 64
+          },
+          "description": "必须为非空 IANA 时区，例如 Asia/Shanghai；具体时区合法性由固件校验。"
+        }
+      ],
+      "outputParams": [
+        {
+          "identifier": "city",
+          "name": "位置名称",
+          "dataType": "string",
+          "required": true,
+          "specs": {
+            "maxLength": 64
+          },
+          "description": "服务端返回的位置显示名称；允许为空，不修改设备已保存的 location。"
+        },
+        {
+          "identifier": "timezone",
+          "name": "时区",
+          "dataType": "string",
+          "required": true,
+          "specs": {
+            "maxLength": 64
+          },
+          "description": "服务端实际采用的时区；不修改设备已保存的 location。"
+        },
+        {
+          "identifier": "weatherMain",
+          "name": "天气主状态",
+          "dataType": "string",
+          "required": true,
+          "specs": {
+            "maxLength": 64
+          },
+          "description": "本次查询的天气主状态。"
+        },
+        {
+          "identifier": "weatherDesc",
+          "name": "天气描述",
+          "dataType": "string",
+          "required": true,
+          "specs": {
+            "maxLength": 256
+          },
+          "description": "本次查询的天气描述。"
+        },
+        {
+          "identifier": "temperature",
+          "name": "当前温度",
+          "dataType": "float",
+          "required": true,
+          "specs": {
+            "unit": "°C"
+          },
+          "description": "本次查询的当前温度，单位 °C。"
+        },
+        {
+          "identifier": "feelsLike",
+          "name": "体感温度",
+          "dataType": "float",
+          "required": true,
+          "specs": {
+            "unit": "°C"
+          },
+          "description": "本次查询的体感温度，单位 °C。"
+        },
+        {
+          "identifier": "humidity",
+          "name": "湿度",
+          "dataType": "int",
+          "required": true,
+          "specs": {
+            "min": 0,
+            "max": 100,
+            "unit": "%"
+          },
+          "description": "本次查询的相对湿度，范围 0 至 100。"
+        },
+        {
+          "identifier": "weatherForecast",
+          "name": "未来天气预报",
+          "dataType": "object",
+          "required": true,
+          "specs": {
+            "children": [
+              {
+                "identifier": "days",
+                "name": "未来预报列表",
+                "dataType": "array",
+                "required": true,
+                "specs": {
+                  "minCount": 0,
+                  "maxCount": 3,
+                  "elementType": "object",
+                  "element": {
+                    "identifier": "day",
+                    "name": "单日预报",
+                    "dataType": "object",
+                    "required": false,
+                    "specs": {
+                      "children": [
+                        {
+                          "identifier": "date",
+                          "name": "预报日期",
+                          "dataType": "string",
+                          "required": true,
+                          "specs": {
+                            "maxLength": 10
+                          },
+                          "description": "按天气响应时区生成的 YYYY-MM-DD 日期。"
+                        },
+                        {
+                          "identifier": "weatherMain",
+                          "name": "天气主状态",
+                          "dataType": "string",
+                          "required": true,
+                          "specs": {
+                            "maxLength": 64
+                          }
+                        },
+                        {
+                          "identifier": "weatherDesc",
+                          "name": "天气描述",
+                          "dataType": "string",
+                          "required": true,
+                          "specs": {
+                            "maxLength": 256
+                          }
+                        },
+                        {
+                          "identifier": "tempMin",
+                          "name": "最低温度",
+                          "dataType": "float",
+                          "required": true,
+                          "specs": {
+                            "unit": "°C"
+                          }
+                        },
+                        {
+                          "identifier": "tempMax",
+                          "name": "最高温度",
+                          "dataType": "float",
+                          "required": true,
+                          "specs": {
+                            "unit": "°C"
+                          }
+                        },
+                        {
+                          "identifier": "humidity",
+                          "name": "湿度",
+                          "dataType": "int",
+                          "required": true,
+                          "specs": {
+                            "min": 0,
+                            "max": 100,
+                            "unit": "%"
+                          }
+                        }
+                      ]
+                    }
+                  }
+                },
+                "description": "默认最多三天，不含当天；上游数据不足时允许少于三天或为空。"
+              }
+            ]
+          },
+          "description": "本次查询的未来预报，days 为 0 至 3 项，不含当天。"
+        }
+      ],
+      "description": "设备调用云端天气服务。发布 type=getWeather 到 req，由云端通过 resp 返回同一 reqId 的查询结果；输入、输出参数分别对应请求和成功响应的 payload。设备接受与当前位置匹配的结果后更新天气属性与 weatherReady；此服务不得作为下行命令或规则动作。",
+      "riskLevel": 0,
+      "requireConfirm": false,
+      "deprecated": false,
+      "sortOrder": 20
+    },
+    {
+      "identifier": "enterConfigMode",
+      "name": "进入配网模式",
+      "direction": "CLOUD_TO_DEVICE",
+      "callType": "async",
+      "inputParams": [],
+      "outputParams": [],
+      "description": "设备保存一次性配网请求并延迟重启，开启 DeskBuddy-Setup 热点。保留已有 Wi-Fi、位置和出厂身份；OTA 执行中返回 BUSY。DONE 表示请求已保存并安排重启，不代表手机已完成配网。",
+      "riskLevel": 1,
+      "requireConfirm": false,
+      "deprecated": false,
+      "sortOrder": 30,
+      "riskDescription": "进入配网会中断当前联网，设备暂时离线。"
     }
   ],
   "events": [
     {
-      "id": "1",
       "identifier": "touch",
       "name": "触摸事件",
       "eventType": "info",
       "outputParams": [
         {
-          "name": "按压类型",
+          "identifier": "pressType",
+          "name": "触摸类型",
+          "dataType": "enum",
+          "required": true,
           "specs": {
+            "enumItems": [
+              {
+                "value": "short",
+                "label": "短按"
+              },
+              {
+                "value": "double",
+                "label": "双击"
+              },
+              {
+                "value": "long",
+                "label": "长按"
+              }
+            ],
             "values": [
               {
-                "name": "短按",
-                "value": "short"
+                "value": "short",
+                "name": "短按"
               },
               {
-                "name": "双击",
-                "value": "double"
+                "value": "double",
+                "name": "双击"
               },
               {
-                "name": "长按",
-                "value": "long"
+                "value": "long",
+                "name": "长按"
               }
             ]
-          },
-          "dataType": "enum",
-          "identifier": "pressType"
+          }
         },
         {
+          "identifier": "durationMs",
           "name": "触摸时长",
-          "specs": {
-            "unit": "ms"
-          },
           "dataType": "int",
-          "identifier": "durationMs"
+          "required": true,
+          "specs": {
+            "min": 0,
+            "unit": "ms"
+          }
         },
         {
+          "identifier": "pageBefore",
           "name": "触摸前页面",
+          "dataType": "enum",
+          "required": true,
           "specs": {
+            "enumItems": [
+              {
+                "value": "emo",
+                "label": "表情页"
+              },
+              {
+                "value": "clock",
+                "label": "时钟页"
+              },
+              {
+                "value": "weather",
+                "label": "天气页"
+              },
+              {
+                "value": "worldClock",
+                "label": "世界时钟页"
+              },
+              {
+                "value": "forecast",
+                "label": "天气预报页"
+              }
+            ],
             "values": [
               {
-                "name": "表情页",
-                "value": "emo"
+                "value": "emo",
+                "name": "表情页"
               },
               {
-                "name": "时钟页",
-                "value": "clock"
+                "value": "clock",
+                "name": "时钟页"
               },
               {
-                "name": "天气页",
-                "value": "weather"
+                "value": "weather",
+                "name": "天气页"
               },
               {
-                "name": "世界时钟页",
-                "value": "worldClock"
+                "value": "worldClock",
+                "name": "世界时钟页"
               },
               {
-                "name": "天气预报页",
-                "value": "forecast"
+                "value": "forecast",
+                "name": "天气预报页"
               }
             ]
-          },
-          "dataType": "enum",
-          "identifier": "pageBefore"
+          }
         },
         {
+          "identifier": "pageAfter",
           "name": "触摸后页面",
+          "dataType": "enum",
+          "required": true,
           "specs": {
+            "enumItems": [
+              {
+                "value": "emo",
+                "label": "表情页"
+              },
+              {
+                "value": "clock",
+                "label": "时钟页"
+              },
+              {
+                "value": "weather",
+                "label": "天气页"
+              },
+              {
+                "value": "worldClock",
+                "label": "世界时钟页"
+              },
+              {
+                "value": "forecast",
+                "label": "天气预报页"
+              }
+            ],
             "values": [
               {
-                "name": "表情页",
-                "value": "emo"
+                "value": "emo",
+                "name": "表情页"
               },
               {
-                "name": "时钟页",
-                "value": "clock"
+                "value": "clock",
+                "name": "时钟页"
               },
               {
-                "name": "天气页",
-                "value": "weather"
+                "value": "weather",
+                "name": "天气页"
               },
               {
-                "name": "世界时钟页",
-                "value": "worldClock"
+                "value": "worldClock",
+                "name": "世界时钟页"
               },
               {
-                "name": "天气预报页",
-                "value": "forecast"
+                "value": "forecast",
+                "name": "天气预报页"
               }
             ]
-          },
-          "dataType": "enum",
-          "identifier": "pageAfter"
+          }
         }
       ],
-      "description": "用户触摸交互事件",
-      "sortOrder": 1
+      "description": "设备检测到触摸交互时上报，区分短按、双击和长按。",
+      "sortOrder": 10
     },
     {
-      "id": "2",
       "identifier": "configPortalEntered",
       "name": "进入配置门户",
       "eventType": "info",
       "outputParams": [
         {
+          "identifier": "reason",
           "name": "进入原因",
+          "dataType": "enum",
+          "required": true,
           "specs": {
+            "enumItems": [
+              {
+                "value": "boot_hold",
+                "label": "启动时长按"
+              },
+              {
+                "value": "wifi_connect_failed",
+                "label": "Wi-Fi 连接失败"
+              },
+              {
+                "value": "missing_wifi_config",
+                "label": "缺少 Wi-Fi 配置"
+              },
+              {
+                "value": "touch_hold",
+                "label": "触摸长按十秒"
+              },
+              {
+                "value": "remote_command",
+                "label": "终端服务调用"
+              }
+            ],
             "values": [
               {
-                "name": "开机长按",
-                "value": "boot_hold"
+                "value": "boot_hold",
+                "name": "启动时长按"
               },
               {
-                "name": "WiFi 连接失败",
-                "value": "wifi_connect_failed"
+                "value": "wifi_connect_failed",
+                "name": "Wi-Fi 连接失败"
               },
               {
-                "name": "缺少 WiFi 配置",
-                "value": "missing_wifi_config"
+                "value": "missing_wifi_config",
+                "name": "缺少 Wi-Fi 配置"
+              },
+              {
+                "value": "touch_hold",
+                "name": "触摸长按十秒"
+              },
+              {
+                "value": "remote_command",
+                "name": "终端服务调用"
               }
             ]
-          },
-          "dataType": "enum",
-          "identifier": "reason"
+          }
         }
       ],
-      "description": "设备进入本地配置网页模式",
-      "sortOrder": 2
+      "description": "设备进入本地配置网页时上报。离线期间事件能否补报取决于固件缓存，不保证即时到达。",
+      "sortOrder": 20
     },
     {
-      "id": "3",
       "identifier": "wifiConnectFailed",
-      "name": "WiFi 连接失败",
+      "name": "Wi-Fi 连接失败",
       "eventType": "alert",
       "outputParams": [
         {
-          "name": "WiFi 名称",
-          "specs": {
-            "maxLength": 64
-          },
+          "identifier": "ssid",
+          "name": "目标 Wi-Fi 名称",
           "dataType": "string",
-          "identifier": "ssid"
-        },
-        {
-          "name": "失败原因码",
-          "specs": {},
-          "dataType": "int",
-          "identifier": "reason"
-        },
-        {
-          "name": "重试次数",
+          "required": false,
           "specs": {
-            "min": 0,
-            "max": 1000
-          },
+            "maxLength": 32
+          }
+        },
+        {
+          "identifier": "reason",
+          "name": "断开原因码",
           "dataType": "int",
-          "identifier": "retryCount"
+          "required": true,
+          "specs": {
+            "min": 0
+          }
+        },
+        {
+          "identifier": "retryCount",
+          "name": "连接重试次数",
+          "dataType": "int",
+          "required": true,
+          "specs": {
+            "min": 0
+          }
         }
       ],
-      "description": "外部 WiFi 连接失败事件",
-      "sortOrder": 3
+      "description": "Wi-Fi 连接失败时记录 ESP Wi-Fi 原因码与本轮重试次数。ssid 可省略，不包含密码；断网时无法立即上传，补报能力需固件支持。",
+      "sortOrder": 30
     },
     {
-      "id": "4",
       "identifier": "weatherRefreshFailed",
       "name": "天气刷新失败",
       "eventType": "alert",
       "outputParams": [
         {
+          "identifier": "stage",
           "name": "失败阶段",
+          "dataType": "enum",
+          "required": true,
           "specs": {
+            "enumItems": [
+              {
+                "value": "request",
+                "label": "请求发送"
+              },
+              {
+                "value": "response",
+                "label": "响应处理"
+              },
+              {
+                "value": "parse",
+                "label": "响应解析"
+              },
+              {
+                "value": "timeout",
+                "label": "响应超时"
+              }
+            ],
             "values": [
               {
-                "name": "请求失败",
-                "value": "request"
+                "value": "request",
+                "name": "请求发送"
               },
               {
-                "name": "响应失败",
-                "value": "response"
+                "value": "response",
+                "name": "响应处理"
               },
               {
-                "name": "解析失败",
-                "value": "parse"
+                "value": "parse",
+                "name": "响应解析"
               },
               {
-                "name": "请求超时",
-                "value": "timeout"
+                "value": "timeout",
+                "name": "响应超时"
               }
             ]
-          },
-          "dataType": "enum",
-          "identifier": "stage"
+          }
         },
         {
-          "name": "状态码",
-          "specs": {},
+          "identifier": "statusCode",
+          "name": "失败状态码",
           "dataType": "int",
-          "identifier": "statusCode"
+          "required": false,
+          "specs": {},
+          "description": "设备可获得的 HTTP 或内部错误码；没有数值码时省略。"
         }
       ],
-      "description": "本地天气刷新失败事件",
-      "sortOrder": 4
+      "description": "设备请求、处理或解析天气失败或超时时上报。MQTT 响应可能只含 UPSTREAM_ERROR 等字符串 code，不能将其直接写入 int statusCode。",
+      "sortOrder": 40
     }
-  ],
-  "createdAt": null,
-  "updatedAt": null
+  ]
 }

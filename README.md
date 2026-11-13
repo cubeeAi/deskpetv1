@@ -1,213 +1,163 @@
-# DeskPet V1 / DeskBuddy
+# DeskBuddy
 
-这是一个基于 `ESP-IDF v5.5.x` 的 `ESP32-C3 mini` 项目，当前主程序已经切换为 DeskBuddy 风格的显示型桌宠实现，并已经按 `doc/deskbuddy-v1的物模型文档.md` 与 `doc/MQTT通讯文档.md` 的约束接入 MQTT 通道。
+基于 **ESP32-C3 + 128×64 OLED** 的桌面小伙伴。支持表情动画、时钟、天气和触摸交互，通过 Wi-Fi 与 Cubee 平台连接。
 
-当前工程不再包含旧版小车控制页面、运动控制接口或 RoboEyes 依赖。
+固件使用原生 ESP-IDF 构建，面向 4 MB Flash 的 ESP32-C3 mini，当前构建环境为 ESP-IDF **v5.5.3**。
 
-## 当前功能
+<p align="center">
+  <img src="doc/官网/images/product-original.png" width="520" alt="DeskBuddy 实物：白色外壳与 OLED 表情屏幕">
+</p>
 
-- `ESP32-C3` 平台，原生 `ESP-IDF` 构建
-- `128x64` I2C OLED 显示
-- 表情眼睛动画与多种情绪状态
-- 本地时钟与世界时钟页面
-- 通过 MQTT `req/resp` 向服务器请求当前天气与 3 日预报
-- 触摸单击、双击、长按交互
-- WiFi / 位置名称 / 经纬度 / 时区配置门户
-- 使用 NVS 持久化保存本地配置
-- MQTT 接入：订阅指令、发布遥测、事件与指令回执
+[硬件接线](#硬件接线) · [快速开始](#快速开始) · [连接平台](#连接-cubee-平台) · [日志与挂测](#日志与挂测) · [开发与测试](#开发与测试) · [文档](#文档)
 
-## MQTT 接入说明
+> 当前处于稳定性验证阶段，持续联网、断线恢复和命令响应仍需实机挂测。离线回归通过不代表已完成长期运行验收。
 
-设备当前按 `deskbuddy-v1` 物模型实现 MQTT 对接。
+## 功能
 
-### MQTT 特性
+| 方向 | 已实现能力 |
+| --- | --- |
+| 显示 | 表情动画、固定情绪与随心随机表情、亮度控制、屏幕测试 |
+| 时钟与天气 | 本地时钟、世界时钟、实时天气、三日预报、天气主题 |
+| 交互 | 单击、双击、页面长按、长按进入配网 |
+| 配网 | 手机热点门户、附近 Wi-Fi 扫描、配置持久化 |
+| 平台接入 | MQTT over TLS、属性控制、服务调用、遥测、事件、两阶段命令回执 |
+| 固件升级 | 签名 OTA、双槽安装、启动确认、失败回滚、状态恢复 |
 
-- 订阅：
-  - `pet/{deviceId}/cmd`
-  - `pet/{deviceId}/resp`
-- 发布：
-  - `pet/{deviceId}/cmd/ack`
-  - `pet/{deviceId}/telemetry`
-  - `pet/{deviceId}/event`
-- 当前已实现的下行服务：
-  - `setEmotion`
-  - `setBrightness`
-  - `setPage`
-  - `setWeatherConfig`
-  - `setWeatherTheme`
-  - `reboot`
-- 当前未实现的通用服务会回：
-  - `UNSUPPORTED_TYPE`
+表情与触摸交互在本地运行。时间同步需要联网，天气、远程控制和平台 OTA 需要有效设备身份及兼容的服务端。
 
-### MQTT 配置方式
+## 硬件接线
 
-MQTT 相关参数**不通过网页配置**。量产设备应通过 `factory_nvs` 分区写入一机一码配置，源码中的常量只作为开发兜底。
+准备 ESP32-C3 mini（4 MB Flash）、128×64 I²C OLED、USB 数据线；触摸模块可选，首次配网不依赖触摸模块。
 
-请在 [app_types.h](/c:/Users/LiChennan/esp/deskpet/deskpetv1/main/app/app_types.h) 顶部修改以下常量：
+| 信号 | ESP32-C3 引脚或参数 |
+| --- | --- |
+| OLED SDA | GPIO8 |
+| OLED SCL | GPIO9 |
+| OLED I²C 地址 | `0x3C` |
+| 触摸输入 | GPIO7，高电平有效 |
 
-```cpp
-constexpr char kMqttBrokerHost[] = "43.153.134.2";
-constexpr int kMqttBrokerPort = 1883;
-constexpr char kMqttDeviceId[] = "deskbuddy-v1-000011";
-constexpr char kMqttSecret[] = "REPLACE_WITH_DEVICE_SECRET";
-```
+信号定义集中在 [app_types.h](main/app/app_types.h)。当前显示列偏移为 `0x02`，按 1.3 寸 SH1106 屏配置；更换屏幕控制器时需核对驱动和偏移。
 
-说明：
+## 快速开始
 
-- `Broker Host`：MQTT Broker 地址
-- `Broker Port`：默认 `1883`
-- `Device ID`：作为 `ClientId` 与 `Username`
-- `Secret`：作为 MQTT `Password`
+### 1. 准备开发环境
 
-如果 `factory_nvs` 中没有真实设备密钥，且 `kMqttSecret` 仍是占位值，设备会自动禁用 MQTT 并在串口日志中提示。
+安装 [ESP-IDF v5.5.3](https://docs.espressif.com/projects/esp-idf/en/v5.5.3/esp32c3/get-started/index.html)，打开已加载环境变量的 ESP-IDF 终端，进入本仓库根目录。下面使用 Windows PowerShell；`COM5` 请替换为实际串口号。
 
-## 目录结构
+### 2. 构建与 USB 烧录
 
-- `main/app/app_main.cpp`：DeskBuddy 主程序入口
-- `main/include/arduino_compat.h`：轻量 Arduino 兼容工具，仅提供 `millis/random`
-- `Arduino/deskbuddy.ino`：原始 Arduino 参考实现
-- `doc/MQTT通讯文档.md`：MQTT 通讯协议说明
-- `doc/deskbuddy-v1的物模型文档.md`：DeskBuddy 专用物模型
-- `main/CMakeLists.txt`：主组件构建配置
+首次构建执行：
 
-## 硬件映射
-
-- `TOUCH = GPIO7`
-- `SDA = GPIO8`
-- `SCL = GPIO9`
-- OLED 地址：`0x3C`
-- OLED 分辨率：`128x64`
-- 若使用 `1.3` 寸 `SH1106` 屏，当前固件已按 `0x02` 列偏移输出，避免直接沿用 `SSD1306` 起始列导致画面左右偏移
-
-## 运行逻辑
-
-### 启动
-
-1. 初始化 NVS、触摸输入和 OLED
-2. 读取 `deskbuddy` NVS namespace
-3. 若开机时触摸脚保持高电平约 3 秒，进入配置门户
-4. 若没有已保存的 WiFi SSID，进入配置门户
-5. 否则尝试连接 WiFi
-6. WiFi 成功后：
-   - 启动 MQTT
-   - 同步时间
-   - 通过 MQTT 请求服务器天气
-   - 进入主循环
-
-### 配置门户
-
-设备进入配置模式后会开启热点：
-
-- SSID：`DeskBuddy-Setup`
-- Password：`12345678`
-
-浏览器访问：
-
-- `http://192.168.4.1/`
-
-可配置字段：
-
-- WiFi SSID
-- WiFi Password
-- Location Name（可选，仅本地显示）
-- Latitude
-- Longitude
-- Timezone
-
-保存后设备会自动重启。
-
-注意：
-
-- MQTT Broker、`deviceId`、`secret` 不在网页中配置
-- 这些参数由固件常量决定
-
-### 页面与交互
-
-- `Page 0`：表情页
-- `Page 1`：时钟页
-- `Page 2`：天气页
-- `Page 3`：世界时钟页
-- `Page 4`：3 日预报页
-- `Page 5`：坏点检测页（支持手动切换白屏、黑屏、竖线、横线、棋盘格、十字边框）
-
-交互规则：
-
-- 单击：在主页面间切换；若在扩展页则返回对应主页面
-- 双击：切换屏幕亮度档位
-- 长按：表情页切换情绪；时钟页进入世界时钟；天气页进入预报；预报页进入坏点检测；坏点检测页返回预报
-- 坏点检测操作：进入后默认先看白屏，单击依次切换黑屏、竖线、横线、棋盘格、十字边框，继续单击会回到白屏
-- 自动轮播：仅在 `0-2` 页面间循环
-
-## 遥测与事件
-
-当前遥测上报字段包括：
-
-- `rssi`
-- `brightness`
-- `version`
-- `wifiConnected`
-- `configPortalActive`
-- `currentPage`
-- `currentMood`
-- `city`
-- `latitude`
-- `longitude`
-- `timezone`
-- `weatherMain`
-- `weatherDesc`
-- `temperature`
-- `feelsLike`
-- `humidity`
-- `weatherReady`
-- `weatherForecast`
-  - 对象结构：`{"days":[...]}`
-
-当前事件上报包括：
-
-- `touch`
-- `configPortalEntered`
-- `wifiConnectFailed`
-- `weatherRefreshFailed`
-
-## 构建
-
-请先进入 ESP-IDF 提供的终端环境，再在项目根目录执行：
-
-```bash
+```powershell
 idf.py set-target esp32c3
 idf.py build
+idf.py -p COM5 flash
 ```
 
-烧录与串口监视：
+默认配置来自 [sdkconfig.defaults](sdkconfig.defaults)，使用 [partitions_ota.csv](partitions_ota.csv) 的双槽布局，应用输出为 `build/deskpetv1.bin`。保留同次构建的 ELF，以便解析异常地址。
 
-```bash
-idf.py -p COM7 flash monitor
+已有设备重刷前先核对分区布局。旧单分区设备需要按 [OTA 接入与首次迁移](doc/OTA接入与迁移.md) 处理，不能直接覆盖应用；已配发设备的 `factory_nvs` 包含身份，普通重刷应保留它。`idf.py flash` 不会替你生成或配置平台凭据。
+
+### 3. 首次配网
+
+1. 手机连接设备热点 **DeskBuddy-Setup**，密码为 **12345678**。
+2. 打开 **http://192.168.4.1**，选择 2.4 GHz Wi-Fi 并输入密码。
+3. 保存后设备重启，尝试联网并进入主界面。
+
+设备缺少 Wi-Fi 配置或启动联网失败时会进入配网模式。已配网后，持续触摸 **10 秒**也可重新进入配网；从第 5 秒开始显示倒计时。配网页仅配置 Wi-Fi，不修改设备身份、位置、时区或 OTA 信任公钥。
+
+### 4. 日常操作
+
+| 操作 | 行为 |
+| --- | --- |
+| 单击 | 切换主页面；扩展页返回对应主页面 |
+| 双击 | 切换亮度档位 |
+| 按住 3 秒至不足 10 秒后松开 | 按页面切换情绪、世界时钟、天气主题、预报或屏幕测试 |
+| 持续按住满 10 秒 | 重启进入配网，松手不会再触发页面长按 |
+
+未设置位置及时区时，默认使用北京和 `Asia/Shanghai`。位置、时区与天气主题可通过平台下发完整配置。随心表情会每隔随机 5～10 秒切换一次，相邻表情不重复。
+
+## 连接 Cubee 平台
+
+正式接入地址为 **mqtt.cubee.chat:8883**，使用 TLS 并校验证书链与主机名。设备以 `deviceId` 作为 Client ID 和用户名，以设备独立 `secret` 作为密码；联网后先启动校时，再连接 MQTT。
+
+平台能力依赖一机一码配置。出厂身份优先从只读 `factory_nvs/factory_cfg` 读取，生成与烧录方式见 [Factory NVS 工具说明](tools/factory_nvs/README.md)。源码中的开发兜底值位于 [app_types.h](main/app/app_types.h)；`REPLACE_WITH_DEVICE_SECRET` 是占位符，没有有效凭据时 MQTT 会禁用。
+
+设备通过 `cubee/{deviceId}/...` 主题交换命令、回执、遥测、事件和请求响应。当前可控制亮度、页面、情绪、天气主题与完整位置，支持 `reboot`、`enterConfigMode` 服务；天气使用 `getWeather` 请求响应。命令先回 `ACCEPTED`，执行后回 `DONE` 或失败码，重复 `reqId` 重放已有回执。
+
+完整字段、主题、错误码和遥测规则以 [MQTT 通讯文档](doc/MQTT通讯文档.md) 和 [DeskBuddy 物模型](doc/deskbuddy-v1的物模型文档.md) 为准；供平台导入的 JSON 见 [物模型定义](doc/deskbuddy-v1-thing-model.json)。
+
+设备 secret、出厂 Excel、NVS CSV/BIN 和每台设备专用烧录包均包含私有信息，应留在 Git 忽略的本地目录中。通用应用与 OTA 包不得携带这些凭据。
+
+## OTA 升级
+
+产品标识、硬件型号和固件版本统一维护在 [deskbuddy_identity.h](main/services/ota/deskbuddy_identity.h)，主控模块为 `MAIN/FIRMWARE`。设备校验签名清单、兼容范围、镜像大小与摘要，写入非活动槽位，并在启动后确认或回滚。
+
+默认信任公钥位于 [trusted_public_key.pem](main/services/ota/trusted_public_key.pem)。独立部署时使用自己的签名密钥，并在构建时指定对应公钥；私钥仅由发布者在本机保管，不进入源码、设备或发布包。
+
+安装合同、分区迁移、换钥约束和发布步骤见 [OTA 接入与迁移](doc/OTA接入与迁移.md)。需要离线分发 USB 包时，使用 [烧录包工具](tools/flashing/README.md)。
+
+## 日志与挂测
+
+串口波特率为 **115200**。在项目根目录执行：
+
+```powershell
+# 实时查看并保存日志，Ctrl+C 停止
+.\tools\monitor\monitor.ps1 -Port COM5
+
+# 连续挂测三天，串口断开后自动尝试重连
+.\tools\monitor\monitor.ps1 -Port COM5 -Soak -DurationSeconds 259200
 ```
 
-请将 `COM7` 替换为你的实际串口号。
+采集脚本默认不主动重启设备，只有显式传入 `-Reset` 才复位。先关闭其他串口监视器，保持电脑供电和唤醒；设备变更 COM 号后需使用新端口重新启动采集。
 
-## 调试建议
+挂测模式为每行添加带时区的电脑接收时间，在 `build/logs/` 下创建独立会话目录，按日期或约 16 MiB 分卷，默认保留本次会话最近 32 份，约 512 MiB。`# COLLECTOR` 标记电脑端的连接、重试和停止；Wi-Fi、MQTT 和复位原因来自设备日志。更多参数见 [串口采集说明](tools/monitor/README.md)。
 
-串口日志中可重点关注以下关键字：
+报告异常时请附上设备型号、固件版本、网络环境、操作时间和脱敏日志。复现命令超时应保留操作前后的完整片段，并与平台的 `reqId` 和上下线记录对齐。
 
-- `app_main start`
-- `connected to wifi`
-- `mqtt starting`
-- `mqtt connected`
-- `got ip`
-- `wifi disconnected`
-- `wifi connect failed`
-- `weather updated from mqtt`
+## 开发与测试
 
-如果设备进入配置页，常见原因通常是：
+```text
+main/
+  app/          启动入口与共享状态
+  display/      OLED 驱动与绘制
+  ui/           页面、表情与触摸交互
+  services/     配网、MQTT、天气、物模型与 OTA
+  assets/       内嵌配网页与字体资源
+doc/            协议、物模型和迁移说明
+tests/          MQTT、配置、交互和 OTA 回归
+tools/          出厂 NVS、USB 打包和串口采集工具
+```
 
-- WiFi 连接失败
-- 开机时触摸脚被误判为长按
-- 没有已保存的 WiFi 配置
+在项目根目录运行已有测试：
 
-## 说明
+```powershell
+# 日志采集器：模拟串口，不连接真实设备
+python -m unittest discover -s tools/monitor -p 'test_*.py'
 
-- 天气由设备发布 `pet/{deviceId}/req` 的 `getWeather` 请求，再由服务器回到 `pet/{deviceId}/resp`
-- 若未配置位置经纬度与时区，天气页面会提示进入配置门户设置
-- 当前仓库中的 [deskbuddy.ino](/c:/Users/LiChennan/esp/deskpet/deskpetv1/Arduino/deskbuddy.ino) 仅作为迁移参考，不再作为运行入口
-- 当前 MQTT 接入能力以 [deskbuddy-v1的物模型文档.md](/c:/Users/LiChennan/esp/deskpet/deskpetv1/doc/deskbuddy-v1的物模型文档.md) 为准
+# 主机端 MQTT、配置、情绪和触摸回归
+.\tests\run_mqtt_protocol_tests.ps1
+
+# OTA 协议、验签和恢复回归
+.\tests\run_ota_tests.ps1
+```
+
+后两项需要 `IDF_PATH` 和主机端 GCC/G++，可通过 `-IdfPath`、`-Compiler` 指定；OTA 测试的 Python 环境还需 `cryptography`。串口采集需要 `pyserial`，出厂 Excel 工具另需 `openpyxl`，各工具会复用现有运行环境。
+
+提交修改前运行受影响的测试。硬件、联网或 OTA 行为有变化时，应补充实机验证并说明测试范围；提交问题或贡献时请保留复现步骤，移除凭据和个人配置。
+
+## 文档
+
+| 文档 | 内容 |
+| --- | --- |
+| [MQTT 通讯](doc/MQTT通讯文档.md) | 设备接入、请求响应、回执与测试 |
+| [DeskBuddy 物模型](doc/deskbuddy-v1的物模型文档.md) | 属性、服务、事件与示例 |
+| [OTA 接入与迁移](doc/OTA接入与迁移.md) | 安装合同、兼容规则、USB 迁移与验证 |
+| [Factory NVS](tools/factory_nvs/README.md) | 设备身份生成与只读出厂分区 |
+| [USB 烧录包](tools/flashing/README.md) | 单机、批量和轻量运行时打包 |
+| [串口日志](tools/monitor/README.md) | 实时采集、连续挂测与日志轮换 |
+| [第三方资源](doc/第三方资源.md) | 依赖许可证与字库来源核对 |
+
+## 许可证
+
+本项目代码采用 [Apache License 2.0](LICENSE)。第三方依赖和资源遵循各自的许可；现有点阵字库的来源授权仍待核实，详见 [第三方资源](doc/第三方资源.md)。

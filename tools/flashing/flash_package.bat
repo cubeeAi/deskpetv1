@@ -7,6 +7,7 @@ set "BOOTLOADER=%FIRMWARE_DIR%\bootloader.bin"
 set "PARTITION_TABLE=%FIRMWARE_DIR%\partition-table.bin"
 set "APP_BIN=%FIRMWARE_DIR%\app.bin"
 set "FACTORY_NVS=%FIRMWARE_DIR%\factory_nvs.bin"
+set "OTA_DATA=%FIRMWARE_DIR%\ota_data_initial.bin"
 set "BUNDLED_PYTHON=%ROOT%tools\runtime\Scripts\python.exe"
 set "SHARED_PYTHON=%ROOT%..\_shared_runtime\Scripts\python.exe"
 set "PYTHON_CMD="
@@ -20,6 +21,7 @@ if not exist "%BOOTLOADER%" goto missing_bootloader
 if not exist "%PARTITION_TABLE%" goto missing_partition
 if not exist "%APP_BIN%" goto missing_app
 if not exist "%FACTORY_NVS%" goto missing_factory
+if not exist "%OTA_DATA%" goto missing_ota_data
 
 set "PORT=%~1"
 if "%PORT%"=="" goto ask_port
@@ -79,7 +81,12 @@ echo [INFO] APP_BIN=%APP_BIN%
 echo [INFO] PYTHON=%PYTHON_CMD%
 echo.
 
-"%PYTHON_CMD%" -m esptool --chip esp32c3 --port %PORT% --baud 460800 write_flash 0x0 "%BOOTLOADER%" 0x8000 "%PARTITION_TABLE%" 0xD000 "%FACTORY_NVS%" 0x10000 "%APP_BIN%"
+rem 仅显式旧 factory 迁移模式清除新 OTA 元数据区域，不触及两类设备 NVS。
+if /i "%~2"=="migrate-factory" (
+    "%PYTHON_CMD%" -m esptool --chip esp32c3 --port %PORT% erase_region 0x10000 0x10000
+    if errorlevel 1 goto flash_failed
+)
+"%PYTHON_CMD%" -m esptool --chip esp32c3 --port %PORT% --baud 460800 write_flash 0x0 "%BOOTLOADER%" 0x8000 "%PARTITION_TABLE%" 0xD000 "%FACTORY_NVS%" 0x10000 "%OTA_DATA%" 0x20000 "%APP_BIN%"
 if errorlevel 1 goto flash_failed
 
 echo.
@@ -101,6 +108,10 @@ goto fail
 :missing_app
 echo [ERROR] Missing app.bin:
 echo %APP_BIN%
+goto fail
+
+:missing_ota_data
+echo [ERROR] Missing ota_data_initial.bin
 goto fail
 
 :missing_factory

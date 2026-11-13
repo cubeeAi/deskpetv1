@@ -65,6 +65,7 @@ const char *mood_to_string(int mood)
     case MOOD_EXCITED: return "excited";
     case MOOD_LOVE: return "love";
     case MOOD_SUSPICIOUS: return "suspicious";
+    case MOOD_RANDOM: return "random";
     default: return "normal";
     }
 }

@@ -1,4 +1,10 @@
 #include "services/app_services.h"
+#include "services/mqtt_protocol.h"
+#include "services/thing_model.h"
+#include "ui/ui_runtime.h"
+#include "services/ota/deskbuddy_ota.h"
+#include "services/ota/deskbuddy_ota_platform.h"
+#include "services/ota/deskbuddy_ota_protocol.h"
 
 #include <algorithm>
 #include <array>
@@ -8,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
+#include <mutex>
 #include <string>
 #include <sys/time.h>
 #include <vector>
@@ -17,6 +25,7 @@
 #include "display/text_render.h"
 
 extern "C" {
+#include "esp_crt_bundle.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_sntp.h"
@@ -25,19 +34,17 @@ extern "C" {
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "cJSON.h"
+extern const char _binary_wifi_setup_html_start[];
+extern const char _binary_wifi_setup_html_end[];
 }
 
+// 保存开发默认值及量产 NVS 连接配置，密钥只用于 MQTT CONNECT 鉴权。
 struct FactoryMqttConfig {
     std::string host = kMqttBrokerHost;
     int port = kMqttBrokerPort;
     std::string device_id = kMqttDeviceId;
     std::string secret = kMqttSecret;
     bool loaded_from_factory_nvs = false;
-};
-
-struct TimezoneAlias {
-    const char *iana;
-    const char *posix;
 };
 
 struct TelemetrySnapshot {
@@ -64,32 +71,22 @@ struct TelemetrySnapshot {
 FactoryMqttConfig g_factory_mqtt = {};
 TelemetrySnapshot g_last_telemetry_snapshot = {};
 bool g_has_last_telemetry_snapshot = false;
+mqtt_protocol::MessageAssembler g_mqtt_receiver;
+mqtt_protocol::CommandInbox g_command_inbox;
+std::mutex g_response_mutex;
+std::deque<std::string> g_pending_responses;
+std::mutex g_ota_request_mutex;
+std::deque<std::string> g_ota_requests;
+std::atomic_uint g_mqtt_connection_revision{0};
 
-constexpr TimezoneAlias kAliases[] = {
-    {"Asia/Shanghai", "CST-8"},
-    {"Asia/Chongqing", "CST-8"},
-    {"Asia/Harbin", "CST-8"},
-    {"Asia/Urumqi", "CST-6"},
-    {"PRC", "CST-8"},
-    {"Asia/Tokyo", "JST-9"},
-    {"Asia/Seoul", "KST-9"},
-    {"Asia/Singapore", "SGT-8"},
-    {"Asia/Hong_Kong", "HKT-8"},
-    {"Asia/Taipei", "CST-8"},
-    {"Asia/Kolkata", "IST-5:30"},
-    {"Asia/Calcutta", "IST-5:30"},
-    {"Europe/London", "GMT0BST,M3.5.0/1,M10.5.0/2"},
-    {"America/New_York", "EST5EDT,M3.2.0/2,M11.1.0/2"},
-    {"America/Los_Angeles", "PST8PDT,M3.2.0/2,M11.1.0/2"},
-    {"UTC", "UTC0"},
-    {"Etc/UTC", "UTC0"},
-};
+bool parse_double_string(const std::string &value, double *out);
 
+// 判断量产连接参数是否完整且设备身份可安全用作单层 Topic，缺少真实密钥时禁用连接。
 bool mqtt_config_ready(const DeviceConfig &config)
 {
     (void)config;
-    return !g_factory_mqtt.host.empty() &&
-           !g_factory_mqtt.device_id.empty() &&
+    return !mqtt_protocol::tls_broker_uri(g_factory_mqtt.host, g_factory_mqtt.port).empty() &&
+           !mqtt_protocol::topic_base(g_factory_mqtt.device_id).empty() &&
            !g_factory_mqtt.secret.empty() &&
            g_factory_mqtt.secret != "REPLACE_WITH_DEVICE_SECRET";
 }
@@ -143,8 +140,14 @@ void load_factory_mqtt_config()
     const std::string host = read_nvs_string(handle, "mqtt_host");
     const std::string device_id = read_nvs_string(handle, "mqtt_device_id");
     const std::string secret = read_nvs_string(handle, "mqtt_secret");
+    const std::string product = read_nvs_string(handle, "product_key");
     const uint32_t port = read_nvs_u32(handle, "mqtt_port", static_cast<uint32_t>(kMqttBrokerPort));
     nvs_close(handle);
+
+    if (!product.empty() && product != DESKBUDDY_PRODUCT_KEY && product != kLegacyFactoryProductKey) {
+        g_factory_mqtt.device_id.clear(); g_factory_mqtt.secret.clear();
+        ESP_LOGE(kTag, "factory product mismatch; MQTT and OTA disabled"); return;
+    }
 
     if (!host.empty()) {
         g_factory_mqtt.host = host;
@@ -185,6 +188,20 @@ void load_config()
     g_config.latitude = read_nvs_string(handle, "lat");
     g_config.longitude = read_nvs_string(handle, "lon");
     g_config.tz = read_nvs_string(handle, "tz");
+    const std::string saved_location = read_nvs_string(handle, "location_v1");
+    if (!saved_location.empty() && saved_location != "null") {
+        auto object = mqtt_protocol::parse_object(saved_location);
+        thing_model::Location location;
+        if (object && thing_model::read_location(object.get(), &location)) {
+            g_config.city = location.city; g_config.latitude = std::to_string(location.latitude);
+            g_config.longitude = std::to_string(location.longitude); g_config.tz = location.timezone;
+        } else {
+            ESP_LOGE(kTag, "saved location invalid; using Beijing defaults until reconfigured");
+            g_config.city.clear(); g_config.latitude.clear(); g_config.longitude.clear(); g_config.tz.clear();
+        }
+    }
+    if (saved_location == "null") { g_config.city.clear(); g_config.latitude.clear(); g_config.longitude.clear(); g_config.tz.clear(); }
+    apply_config_defaults(&g_config);
     g_config.weather_theme = read_nvs_string(handle, "weather_theme");
     nvs_close(handle);
 
@@ -221,10 +238,23 @@ esp_err_t save_config(const DeviceConfig &config)
 
     err = nvs_set_str(handle, "ssid", config.ssid.c_str());
     if (err == ESP_OK) err = nvs_set_str(handle, "pass", config.pass.c_str());
-    if (err == ESP_OK) err = nvs_set_str(handle, "city", config.city.c_str());
-    if (err == ESP_OK) err = nvs_set_str(handle, "lat", config.latitude.c_str());
-    if (err == ESP_OK) err = nvs_set_str(handle, "lon", config.longitude.c_str());
-    if (err == ESP_OK) err = nvs_set_str(handle, "tz", config.tz.c_str());
+    if (err == ESP_OK) {
+        double latitude = 0, longitude = 0;
+        cJSON *object = cJSON_CreateObject();
+        if (!object) err = ESP_ERR_NO_MEM;
+        else if (parse_double_string(config.latitude, &latitude) && parse_double_string(config.longitude, &longitude) &&
+                 std::isfinite(latitude) && std::isfinite(longitude) && latitude >= -90 && latitude <= 90 &&
+                 longitude >= -180 && longitude <= 180 && thing_model::posix_timezone(config.tz)) {
+            cJSON_AddStringToObject(object, "city", config.city.c_str());
+            cJSON_AddNumberToObject(object, "latitude", latitude); cJSON_AddNumberToObject(object, "longitude", longitude);
+            cJSON_AddStringToObject(object, "timezone", config.tz.c_str());
+            char *json = cJSON_PrintUnformatted(object);
+            err = json ? nvs_set_str(handle, "location_v1", json) : ESP_ERR_NO_MEM; cJSON_free(json);
+        } else if (config.latitude.empty() && config.longitude.empty()) {
+            err = nvs_set_str(handle, "location_v1", "null");
+        } else err = ESP_ERR_INVALID_ARG;
+        cJSON_Delete(object);
+    }
     if (err == ESP_OK) err = nvs_set_str(handle, "weather_theme", config.weather_theme.c_str());
     if (err == ESP_OK) err = nvs_commit(handle);
     nvs_close(handle);
@@ -255,8 +285,10 @@ void clear_pending_weather_request()
     g_mqtt.weather_req_sent_at = 0;
 }
 
+// 安排普通重启；OTA 接单前后保持互斥，防止中断目标槽位激活。
 void schedule_restart()
 {
+    if (deskbuddy_ota_busy()) return;
     ESP_LOGI(kTag, "restart scheduled in %lu ms", kRestartDelayMs);
     g_restart_requested.store(true);
     g_restart_requested_at.store(millis());
@@ -264,13 +296,68 @@ void schedule_restart()
 
 void maybe_restart()
 {
-    if (!g_restart_requested.load()) {
+    if (deskbuddy_ota_busy() || !g_restart_requested.load()) {
         return;
     }
     if (millis() - g_restart_requested_at.load() < kRestartDelayMs) {
         return;
     }
     esp_restart();
+}
+
+// 消费一次性配网请求，仅清理请求键；正常重启继续使用原来的 Wi-Fi、位置和出厂身份。
+ConfigModeRequest consume_config_mode_request()
+{
+    nvs_handle_t handle = 0;
+    esp_err_t error = nvs_open(kConfigNamespace, NVS_READONLY, &handle);
+    if (error != ESP_OK) return ConfigModeRequest::None;
+    uint8_t requested = 0;
+    error = nvs_get_u8(handle, "config_once", &requested);
+    nvs_close(handle);
+    if (error != ESP_OK || (requested != static_cast<uint8_t>(ConfigModeRequest::TouchHold) &&
+                           requested != static_cast<uint8_t>(ConfigModeRequest::RemoteCommand))) {
+        return ConfigModeRequest::None;
+    }
+
+    error = nvs_open(kConfigNamespace, NVS_READWRITE, &handle);
+    if (error == ESP_OK) {
+        error = nvs_erase_key(handle, "config_once");
+        if (error == ESP_OK) error = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    if (error != ESP_OK) ESP_LOGW(kTag, "one-shot config flag could not be cleared: %s", esp_err_to_name(error));
+    ESP_LOGI(kTag, "one-shot config request consumed; saved Wi-Fi and factory identity preserved");
+    return static_cast<ConfigModeRequest>(requested);
+}
+
+// 先持久化进入原因，再延迟重启，给 MQTT 最终回执留出发送时间；升级执行中拒绝切换网络。
+esp_err_t request_config_mode_on_restart(ConfigModeRequest source)
+{
+    if (source != ConfigModeRequest::TouchHold && source != ConfigModeRequest::RemoteCommand) return ESP_ERR_INVALID_ARG;
+    if (g_ui.in_config_mode) {
+        ESP_LOGI(kTag, "CONFIG_PORTAL_READY: DeskBuddy-Setup http://192.168.4.1");
+        return ESP_OK;
+    }
+    if (deskbuddy_ota_busy() || g_restart_requested.load()) {
+        ESP_LOGW(kTag, "CONFIG_PORTAL_REJECTED: OTA or restart in progress");
+        return ESP_ERR_INVALID_STATE;
+    }
+    nvs_handle_t handle = 0;
+    esp_err_t error = nvs_open(kConfigNamespace, NVS_READWRITE, &handle);
+    if (error == ESP_OK) {
+        error = nvs_set_u8(handle, "config_once", static_cast<uint8_t>(source));
+        if (error == ESP_OK) error = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    if (error != ESP_OK) {
+        ESP_LOGE(kTag, "CONFIG_PORTAL_REJECTED: NVS error %s", esp_err_to_name(error));
+        return error;
+    }
+    ESP_LOGW(kTag, "CONFIG_PORTAL_REQUESTED: source=%s; saved Wi-Fi, location and factory identity preserved",
+        source == ConfigModeRequest::TouchHold ? "touch_hold" : "remote_command");
+    g_ui.config_restart_pending = true;
+    schedule_restart();
+    return ESP_OK;
 }
 
 void init_nvs()
@@ -283,11 +370,6 @@ void init_nvs()
     }
     ESP_ERROR_CHECK(err);
     esp_err_t factory_err = nvs_flash_init_partition(kFactoryNvsPartition);
-    if (factory_err == ESP_ERR_NVS_NO_FREE_PAGES || factory_err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_LOGW(kTag, "factory nvs requires erase, reinitializing");
-        ESP_ERROR_CHECK(nvs_flash_erase_partition(kFactoryNvsPartition));
-        factory_err = nvs_flash_init_partition(kFactoryNvsPartition);
-    }
     if (factory_err != ESP_OK) {
         ESP_LOGW(kTag, "factory nvs init skipped: partition='%s' err=%s", kFactoryNvsPartition, esp_err_to_name(factory_err));
     }
@@ -323,6 +405,8 @@ void init_wifi_stack()
     auto wifi_handler = [](void *, esp_event_base_t event_base, int32_t event_id, void *event_data) {
         if (event_base == WIFI_EVENT) {
             if (event_id == WIFI_EVENT_STA_START) {
+                // 配网使用 AP+STA 扫描，STA 仅用于发现网络，不主动连接旧 Wi-Fi。
+                if (g_ui.in_config_mode) return;
                 const esp_err_t err = esp_wifi_connect();
                 if (err != ESP_OK) {
                     ESP_LOGW(kTag, "wifi connect on start failed: %s", esp_err_to_name(err));
@@ -390,6 +474,7 @@ void reset_mqtt_topics()
     g_mqtt.topic_req.clear();
 }
 
+// 使用已校验的设备身份构造新网关 ACL 允许的六个 Topic。
 void build_mqtt_topics()
 {
     reset_mqtt_topics();
@@ -397,7 +482,7 @@ void build_mqtt_topics()
         return;
     }
 
-    const std::string base = "pet/" + g_factory_mqtt.device_id;
+    const std::string base = mqtt_protocol::topic_base(g_factory_mqtt.device_id);
     g_mqtt.topic_cmd = base + "/cmd";
     g_mqtt.topic_resp = base + "/resp";
     g_mqtt.topic_ack = base + "/cmd/ack";
@@ -406,48 +491,63 @@ void build_mqtt_topics()
     g_mqtt.topic_req = base + "/req";
 }
 
-bool mqtt_req_id_seen(const std::string &req_id)
+// 将报文交给 ESP-MQTT outbox；不等待网络发送或 PUBACK，回调与业务 worker 均可调用。
+bool mqtt_enqueue_payload(const std::string &topic, const std::string &json, int qos)
 {
-    for (const auto &cached : g_mqtt.recent_req_ids) {
-        if (!cached.empty() && cached == req_id) {
-            return true;
-        }
+    if (!g_mqtt_connected.load() || g_mqtt.client == nullptr || json.empty() || topic.empty()) {
+        return false;
     }
-    return false;
+    ESP_LOGI(kTag, "mqtt enqueue topic=%s qos=%d bytes=%u", topic.c_str(), qos, static_cast<unsigned>(json.size()));
+    const int msg_id = esp_mqtt_client_enqueue(g_mqtt.client, topic.c_str(), json.c_str(), json.size(), qos, 0, true);
+    ESP_LOGI(kTag, "mqtt publish result: topic=%s msg_id=%d", topic.c_str(), msg_id);
+    return msg_id >= 0;
 }
 
-void remember_mqtt_req_id(const std::string &req_id)
-{
-    if (req_id.empty()) {
-        return;
-    }
-    g_mqtt.recent_req_ids[g_mqtt.recent_req_index] = req_id;
-    g_mqtt.recent_req_index = (g_mqtt.recent_req_index + 1) % g_mqtt.recent_req_ids.size();
-}
-
+// 序列化 JSON 并入 MQTT outbox；调用者保留 root 的所有权，失败时返回 false。
 bool mqtt_publish_json(const std::string &topic, cJSON *root, int qos)
 {
-    if (!g_mqtt_connected.load() || g_mqtt.client == nullptr || root == nullptr || topic.empty()) {
-        ESP_LOGW(
-            kTag,
-            "mqtt publish skipped: connected=%s client=%s topic='%s'",
-            g_mqtt_connected.load() ? "true" : "false",
-            g_mqtt.client != nullptr ? "ready" : "null",
-            topic.c_str());
+    if (root == nullptr) {
         return false;
     }
-
     char *json = cJSON_PrintUnformatted(root);
     if (json == nullptr) {
-        ESP_LOGE(kTag, "mqtt publish failed: cJSON_PrintUnformatted returned null");
         return false;
     }
-
-    ESP_LOGI(kTag, "mqtt publish topic=%s qos=%d payload=%s", topic.c_str(), qos, json);
-    const int msg_id = esp_mqtt_client_publish(g_mqtt.client, topic.c_str(), json, 0, qos, 0);
-    ESP_LOGI(kTag, "mqtt publish result: topic=%s msg_id=%d", topic.c_str(), msg_id);
+    const bool sent = mqtt_enqueue_payload(topic, json, qos);
     cJSON_free(json);
-    return msg_id >= 0;
+    return sent;
+}
+
+// 为 OTA worker 提供已验证的身份；不使用占位凭据确认新镜像健康。
+extern "C" const char *deskbuddy_device_id()
+{
+    return mqtt_config_ready(g_config) ? g_factory_mqtt.device_id.c_str() : "";
+}
+
+// 仅查询原子连接标记，避免 OTA 线程读取 UI 运行状态。
+extern "C" bool deskbuddy_mqtt_is_connected() { return g_mqtt_connected.load(); }
+
+// 发布稳定 OTA 信封，返回 transport 消息 ID 供持久化发件箱匹配 PUBACK。
+extern "C" int deskbuddy_mqtt_publish_ota(const char *envelope, bool event)
+{
+    if (!envelope || !g_mqtt_connected.load() || !g_mqtt.client) return -1;
+    const std::string &topic = event ? g_mqtt.topic_event : g_mqtt.topic_ack;
+    return esp_mqtt_client_enqueue(g_mqtt.client, topic.c_str(), envelope, 0, 1, 0, true);
+}
+
+// 关键版本快照独立构造，仅在 OTA 已按顺序补报进度后由 worker 发布。
+extern "C" int deskbuddy_mqtt_publish_ota_version()
+{
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return -1;
+    cJSON_AddNumberToObject(root, "schemaVersion", 1);
+    cJSON_AddNumberToObject(root, "ts", static_cast<double>(deskbuddy_utc_epoch_seconds()));
+    cJSON_AddStringToObject(root, "firmwareVersion", kFirmwareVersion);
+    if (!deskbuddy_version_append(root)) { cJSON_Delete(root); return -1; }
+    char *json = cJSON_PrintUnformatted(root); cJSON_Delete(root);
+    const int id = json && g_mqtt_connected.load() && g_mqtt.client
+        ? esp_mqtt_client_enqueue(g_mqtt.client, g_mqtt.topic_telemetry.c_str(), json, 0, 1, 0, true) : -1;
+    cJSON_free(json); return id;
 }
 
 int current_rssi()
@@ -459,21 +559,46 @@ int current_rssi()
     return 0;
 }
 
-void publish_cmd_ack(const std::string &req_id, bool ok, const char *code, const char *message)
+// 构造业务回执，墙钟秒/毫秒与单调时钟分别上报；重投缓存保留本次原始时间字段。
+std::string build_cmd_ack(const std::string &req_id, bool ok, const char *code, const char *message)
 {
     cJSON *root = cJSON_CreateObject();
     if (root == nullptr) {
-        return;
+        return {};
     }
-
     cJSON_AddNumberToObject(root, "schemaVersion", 1);
     cJSON_AddStringToObject(root, "reqId", req_id.c_str());
     cJSON_AddBoolToObject(root, "ok", ok);
     cJSON_AddStringToObject(root, "code", code);
     cJSON_AddStringToObject(root, "message", message);
-    cJSON_AddNumberToObject(root, "ts", static_cast<double>(std::time(nullptr)));
-    mqtt_publish_json(g_mqtt.topic_ack, root, 1);
+    timeval now = {};
+    gettimeofday(&now, nullptr);
+    cJSON_AddNumberToObject(root, "ts", static_cast<double>(now.tv_sec));
+    cJSON_AddNumberToObject(root, "timestamp", static_cast<double>(now.tv_sec) * 1000 + now.tv_usec / 1000);
+    cJSON_AddNumberToObject(root, "seq", static_cast<double>(esp_timer_get_time() / 1000));
+    char *json = cJSON_PrintUnformatted(root);
+    const std::string result = json != nullptr ? json : "";
+    cJSON_free(json);
     cJSON_Delete(root);
+    return result;
+}
+
+// 发布未接单请求的拒绝回执，不改动同一 reqId 已存在的执行结果。
+void publish_cmd_ack(const std::string &req_id, bool ok, const char *code, const char *message)
+{
+    mqtt_enqueue_payload(g_mqtt.topic_ack, build_cmd_ack(req_id, ok, code, message), 1);
+}
+
+// 先保存最终结果再尝试上报；断线或上报失败后平台重投可取得既有结果。
+void complete_mqtt_command(const std::string &req_id, bool ok, const char *code, const char *message)
+{
+    const std::string ack = build_cmd_ack(req_id, ok, code, message);
+    if (ack.empty()) {
+        ESP_LOGE(kTag, "cannot serialize final command ack: reqId=%s", req_id.c_str());
+        return;
+    }
+    g_command_inbox.complete(req_id, ack);
+    mqtt_enqueue_payload(g_mqtt.topic_ack, ack, 1);
 }
 
 uint64_t current_timestamp_ms()
@@ -488,11 +613,10 @@ uint64_t current_timestamp_ms()
         }
     }
 
-    const uint64_t fallback_ms = esp_timer_get_time() / 1000ULL;
-    ESP_LOGW(kTag, "timestamp fallback to uptime ms=%llu because wall clock is not ready", fallback_ms);
-    return fallback_ms;
+    return static_cast<uint64_t>(std::time(nullptr)) * 1000ULL;
 }
 
+// 发布物模型事件并接管 params 所有权；稳定 messageId 随 outbox 中同一报文重发。
 void publish_event_object(const char *event_id, const char *event_type, cJSON *params)
 {
     cJSON *root = cJSON_CreateObject();
@@ -504,6 +628,12 @@ void publish_event_object(const char *event_id, const char *event_type, cJSON *p
     }
 
     cJSON_AddStringToObject(root, "eventId", event_id);
+    static const uint64_t boot_id = (static_cast<uint64_t>(esp_random()) << 32) | esp_random();
+    static std::atomic_uint event_sequence{0};
+    char message_id[64] = {};
+    std::snprintf(message_id, sizeof(message_id), "event-%016llx-%u",
+                  static_cast<unsigned long long>(boot_id), ++event_sequence);
+    cJSON_AddStringToObject(root, "messageId", message_id);
     cJSON_AddStringToObject(root, "eventType", event_type);
     cJSON_AddNumberToObject(root, "timestamp", static_cast<double>(current_timestamp_ms()));
     if (params != nullptr) {
@@ -521,16 +651,16 @@ void publish_touch_event(const char *press_type, unsigned long duration_ms, int 
         "touch event: pressType=%s durationMs=%lu pageBefore=%s pageAfter=%s",
         press_type,
         duration_ms,
-        page_to_string(page_before),
-        page_to_string(page_after));
+        page_to_string(page_before == PAGE_PIXEL_TEST ? PAGE_EMO : page_before),
+        page_to_string(page_after == PAGE_PIXEL_TEST ? PAGE_EMO : page_after));
     cJSON *params = cJSON_CreateObject();
     if (params == nullptr) {
         return;
     }
     cJSON_AddStringToObject(params, "pressType", press_type);
     cJSON_AddNumberToObject(params, "durationMs", static_cast<double>(duration_ms));
-    cJSON_AddStringToObject(params, "pageBefore", page_to_string(page_before));
-    cJSON_AddStringToObject(params, "pageAfter", page_to_string(page_after));
+    cJSON_AddStringToObject(params, "pageBefore", page_to_string(page_before == PAGE_PIXEL_TEST ? PAGE_EMO : page_before));
+    cJSON_AddStringToObject(params, "pageAfter", page_to_string(page_after == PAGE_PIXEL_TEST ? PAGE_EMO : page_after));
     publish_event_object("touch", "info", params);
 }
 
@@ -592,7 +722,6 @@ cJSON *build_weather_forecast_telemetry_object()
             continue;
         }
         cJSON_AddStringToObject(entry, "date", forecast.date.c_str());
-        cJSON_AddStringToObject(entry, "dayName", forecast.day_name.c_str());
         cJSON_AddStringToObject(entry, "weatherMain", forecast.weather_main.c_str());
         cJSON_AddStringToObject(entry, "weatherDesc", forecast.weather_desc.c_str());
         cJSON_AddNumberToObject(entry, "tempMin", forecast.temp_min);
@@ -627,8 +756,8 @@ TelemetrySnapshot capture_telemetry_snapshot()
     snapshot.brightness = g_ui.brightness_percent;
     snapshot.wifi_connected = g_wifi_connected.load();
     snapshot.config_portal_active = g_ui.in_config_mode;
-    snapshot.current_page = page_to_string(g_ui.current_page);
-    snapshot.current_mood = mood_to_string(g_eyes.current_mood);
+    snapshot.current_page = page_to_string(g_ui.current_page == PAGE_PIXEL_TEST ? PAGE_EMO : g_ui.current_page);
+    snapshot.current_mood = mood_to_string(g_eyes.mood.selected());
     snapshot.city = g_config.city;
     snapshot.weather_theme = g_config.weather_theme;
     snapshot.latitude = g_config.latitude;
@@ -670,34 +799,47 @@ void add_weather_forecast_json(cJSON *root, const std::string &weather_forecast_
     }
 }
 
+// 添加网关公共字段；完整版本对象须在 OTA 恢复报告完成后生成。
 void add_telemetry_metadata(cJSON *root)
 {
+    cJSON_AddStringToObject(root, "firmwareVersion", kFirmwareVersion);
     cJSON_AddNumberToObject(root, "schemaVersion", 1);
     cJSON_AddNumberToObject(root, "ts", static_cast<double>(std::time(nullptr)));
+}
+
+// 按新版物模型整组上报位置；未配置时省略，零经纬度是合法值。
+bool add_location(cJSON *root, const TelemetrySnapshot &snapshot)
+{
+    double latitude = 0, longitude = 0;
+    if (!parse_double_string(snapshot.latitude, &latitude) || !parse_double_string(snapshot.longitude, &longitude) ||
+        !std::isfinite(latitude) || !std::isfinite(longitude) || latitude < -90 || latitude > 90 ||
+        longitude < -180 || longitude > 180 || !thing_model::posix_timezone(snapshot.timezone)) return false;
+    cJSON *location = cJSON_AddObjectToObject(root, "location");
+    return location && cJSON_AddStringToObject(location, "city", snapshot.city.c_str()) &&
+        cJSON_AddNumberToObject(location, "latitude", latitude) && cJSON_AddNumberToObject(location, "longitude", longitude) &&
+        cJSON_AddStringToObject(location, "timezone", snapshot.timezone.c_str());
 }
 
 int add_full_telemetry_properties(cJSON *root, const TelemetrySnapshot &snapshot)
 {
     cJSON_AddNumberToObject(root, "rssi", snapshot.rssi);
     cJSON_AddNumberToObject(root, "brightness", snapshot.brightness);
-    cJSON_AddStringToObject(root, "version", kFirmwareVersion);
     cJSON_AddBoolToObject(root, "wifiConnected", snapshot.wifi_connected);
     cJSON_AddBoolToObject(root, "configPortalActive", snapshot.config_portal_active);
     cJSON_AddStringToObject(root, "currentPage", snapshot.current_page.c_str());
     cJSON_AddStringToObject(root, "currentMood", snapshot.current_mood.c_str());
-    cJSON_AddStringToObject(root, "city", snapshot.city.c_str());
     cJSON_AddStringToObject(root, "weatherTheme", snapshot.weather_theme.c_str());
-    add_optional_number_from_string(root, "latitude", snapshot.latitude, false);
-    add_optional_number_from_string(root, "longitude", snapshot.longitude, false);
-    cJSON_AddStringToObject(root, "timezone", snapshot.timezone.c_str());
-    cJSON_AddStringToObject(root, "weatherMain", snapshot.weather_main.c_str());
-    cJSON_AddStringToObject(root, "weatherDesc", snapshot.weather_desc.c_str());
-    cJSON_AddNumberToObject(root, "temperature", snapshot.temperature);
-    cJSON_AddNumberToObject(root, "feelsLike", snapshot.feels_like);
-    cJSON_AddNumberToObject(root, "humidity", snapshot.humidity);
+    add_location(root, snapshot);
     cJSON_AddBoolToObject(root, "weatherReady", snapshot.weather_ready);
-    add_weather_forecast_json(root, snapshot.weather_forecast_json);
-    return 20;
+    if (!snapshot.weather_main.empty() && snapshot.weather_main != "LOADING") {
+        cJSON_AddStringToObject(root, "weatherMain", snapshot.weather_main.c_str());
+        cJSON_AddStringToObject(root, "weatherDesc", snapshot.weather_desc.c_str());
+        cJSON_AddNumberToObject(root, "temperature", snapshot.temperature);
+        cJSON_AddNumberToObject(root, "feelsLike", snapshot.feels_like);
+        cJSON_AddNumberToObject(root, "humidity", snapshot.humidity);
+        add_weather_forecast_json(root, snapshot.weather_forecast_json);
+    }
+    return 16;
 }
 
 int add_changed_telemetry_properties(cJSON *root, const TelemetrySnapshot &current, const TelemetrySnapshot &previous)
@@ -728,26 +870,15 @@ int add_changed_telemetry_properties(cJSON *root, const TelemetrySnapshot &curre
         cJSON_AddStringToObject(root, "currentMood", current.current_mood.c_str());
         ++changed_count;
     }
-    if (current.city != previous.city) {
-        cJSON_AddStringToObject(root, "city", current.city.c_str());
-        ++changed_count;
+    if (current.city != previous.city || current.latitude != previous.latitude ||
+        current.longitude != previous.longitude || current.timezone != previous.timezone) {
+        if (add_location(root, current)) ++changed_count;
     }
     if (current.weather_theme != previous.weather_theme) {
         cJSON_AddStringToObject(root, "weatherTheme", current.weather_theme.c_str());
         ++changed_count;
     }
-    if (current.latitude != previous.latitude) {
-        add_optional_number_from_string(root, "latitude", current.latitude, true);
-        ++changed_count;
-    }
-    if (current.longitude != previous.longitude) {
-        add_optional_number_from_string(root, "longitude", current.longitude, true);
-        ++changed_count;
-    }
-    if (current.timezone != previous.timezone) {
-        cJSON_AddStringToObject(root, "timezone", current.timezone.c_str());
-        ++changed_count;
-    }
+    if (current.weather_main != "LOADING") {
     if (current.weather_main != previous.weather_main) {
         cJSON_AddStringToObject(root, "weatherMain", current.weather_main.c_str());
         ++changed_count;
@@ -768,11 +899,12 @@ int add_changed_telemetry_properties(cJSON *root, const TelemetrySnapshot &curre
         cJSON_AddNumberToObject(root, "humidity", current.humidity);
         ++changed_count;
     }
+    }
     if (current.weather_ready != previous.weather_ready) {
         cJSON_AddBoolToObject(root, "weatherReady", current.weather_ready);
         ++changed_count;
     }
-    if (current.weather_forecast_json != previous.weather_forecast_json) {
+    if (current.weather_main != "LOADING" && current.weather_forecast_json != previous.weather_forecast_json) {
         add_weather_forecast_json(root, current.weather_forecast_json);
         ++changed_count;
     }
@@ -810,6 +942,7 @@ void publish_telemetry_snapshot(bool full)
     }
 
     add_telemetry_metadata(root);
+    if (deskbuddy_ota_version_report_ready()) deskbuddy_version_append(root);
     const bool force_full = full || !g_has_last_telemetry_snapshot;
     const int property_count = force_full
         ? add_full_telemetry_properties(root, current)
@@ -849,7 +982,6 @@ void stop_mqtt()
 
     ESP_LOGI(kTag, "stopping mqtt client");
     g_mqtt_connected.store(false);
-    g_mqtt.connected = false;
     clear_pending_weather_request();
     esp_mqtt_client_stop(g_mqtt.client);
     esp_mqtt_client_destroy(g_mqtt.client);
@@ -886,205 +1018,231 @@ bool resolve_weather_coordinates(double *lat, double *lon)
     return true;
 }
 
+// MQTT DATA 回调只校验并接单，预留容量后立即上报 ACCEPTED；重复请求重放既有回执。
 void handle_mqtt_command(const std::string &payload)
 {
-    cJSON *root = cJSON_ParseWithLength(payload.c_str(), payload.size());
-    if (root == nullptr) {
-        publish_cmd_ack("", false, "BAD_PAYLOAD", "invalid json");
+    if (!deskbuddy_ota_json_is_bounded(payload.data(), payload.size())) {
+        ESP_LOGW(kTag, "command rejected: invalid JSON bounds"); return;
+    }
+    auto root = mqtt_protocol::parse_object(payload);
+    const std::string req_id = json_string(root.get(), "reqId");
+    const std::string type = json_string(root.get(), "type");
+    cJSON *payload_obj = cJSON_GetObjectItemCaseSensitive(root.get(), "payload");
+    if (!root || !mqtt_protocol::valid_envelope(root.get()) ||
+        (payload_obj != nullptr && !cJSON_IsObject(payload_obj) && !cJSON_IsNull(payload_obj))) {
+        publish_cmd_ack(req_id, false, "BAD_PAYLOAD", "invalid command envelope");
         return;
     }
-
-    const int schema_version = static_cast<int>(json_number(root, "schemaVersion", -1));
-    const std::string type = json_string(root, "type");
-    const std::string req_id = json_string(root, "reqId");
-    cJSON *payload_obj = cJSON_GetObjectItemCaseSensitive(root, "payload");
-
-    if (schema_version != 1 || type.empty() || req_id.empty()) {
-        publish_cmd_ack(req_id, false, "BAD_PAYLOAD", "missing required fields");
-        cJSON_Delete(root);
+    if (type == "ota.switch") {
+        const std::lock_guard<std::mutex> lock(g_ota_request_mutex);
+        if (g_ota_requests.size() >= 2) publish_cmd_ack(req_id, false, "BUSY", "OTA admission queue full");
+        else g_ota_requests.push_back(payload);
         return;
     }
-
-    if (mqtt_req_id_seen(req_id)) {
-        publish_cmd_ack(req_id, false, "DUPLICATE", "duplicate reqId");
-        cJSON_Delete(root);
-        return;
-    }
-    remember_mqtt_req_id(req_id);
-
-    if (type == "setBrightness") {
-        if (payload_obj == nullptr) {
-            publish_cmd_ack(req_id, false, "BAD_PAYLOAD", "missing payload");
-        } else {
-            const int brightness = static_cast<int>(json_number(payload_obj, "brightness", -1));
-            if (brightness < 0 || brightness > 100) {
-                publish_cmd_ack(req_id, false, "BAD_PAYLOAD", "brightness out of range");
-            } else {
-                apply_display_brightness(brightness);
-                publish_telemetry_if_connected();
-                publish_cmd_ack(req_id, true, "DONE", "brightness updated");
-            }
-        }
-    } else if (type == "setEmotion") {
-        if (payload_obj == nullptr) {
-            publish_cmd_ack(req_id, false, "BAD_PAYLOAD", "missing payload");
-        } else {
-            const std::string emotion = json_string(payload_obj, "emotion");
-            int mood = MOOD_NORMAL;
-            if (!emotion_to_mood(emotion, &mood)) {
-                publish_cmd_ack(req_id, false, "BAD_PAYLOAD", "invalid emotion");
-            } else {
-                g_eyes.current_mood = mood;
-                g_eyes.last_saccade = 0;
-                publish_telemetry_if_connected();
-                publish_cmd_ack(req_id, true, "DONE", "emotion updated");
-            }
-        }
-    } else if (type == "setPage") {
-        if (payload_obj == nullptr) {
-            publish_cmd_ack(req_id, false, "BAD_PAYLOAD", "missing payload");
-        } else {
-            const std::string page_value = json_string(payload_obj, "page");
-            int page = PAGE_EMO;
-            if (!parse_page(page_value, &page)) {
-                publish_cmd_ack(req_id, false, "BAD_PAYLOAD", "invalid page");
-            } else {
-                g_ui.current_page = page;
-                g_ui.last_page_switch = millis();
-                publish_telemetry_if_connected();
-                publish_cmd_ack(req_id, true, "DONE", "page updated");
-            }
-        }
-    } else if (type == "setWeatherConfig") {
-        if (payload_obj == nullptr) {
-            publish_cmd_ack(req_id, false, "BAD_PAYLOAD", "missing payload");
-        } else {
-            DeviceConfig next = g_config;
-
-            cJSON *city_item = cJSON_GetObjectItemCaseSensitive(payload_obj, "city");
-            cJSON *latitude_item = cJSON_GetObjectItemCaseSensitive(payload_obj, "latitude");
-            cJSON *longitude_item = cJSON_GetObjectItemCaseSensitive(payload_obj, "longitude");
-            cJSON *tz_item = cJSON_GetObjectItemCaseSensitive(payload_obj, "timezone");
-
-            bool has_update = false;
-
-            if (cJSON_IsString(city_item) && city_item->valuestring != nullptr) {
-                next.city = city_item->valuestring;
-                has_update = true;
-            }
-            if (cJSON_IsString(latitude_item) && latitude_item->valuestring != nullptr) {
-                next.latitude = latitude_item->valuestring;
-                has_update = true;
-            }
-            if (cJSON_IsNumber(latitude_item)) {
-                next.latitude = std::to_string(latitude_item->valuedouble);
-                has_update = true;
-            }
-            if (cJSON_IsString(longitude_item) && longitude_item->valuestring != nullptr) {
-                next.longitude = longitude_item->valuestring;
-                has_update = true;
-            }
-            if (cJSON_IsNumber(longitude_item)) {
-                next.longitude = std::to_string(longitude_item->valuedouble);
-                has_update = true;
-            }
-            if (cJSON_IsString(tz_item) && tz_item->valuestring != nullptr) {
-                next.tz = tz_item->valuestring;
-                has_update = true;
-            }
-
-            if (!has_update) {
-                publish_cmd_ack(req_id, false, "BAD_PAYLOAD", "no supported weather config fields");
-            } else if (next.latitude.empty() || next.longitude.empty() || next.tz.empty()) {
-                publish_cmd_ack(req_id, false, "BAD_PAYLOAD", "latitude, longitude and timezone must not be empty");
-            } else {
-                const esp_err_t save_err = save_config(next);
-                if (save_err != ESP_OK) {
-                    publish_cmd_ack(req_id, false, "INTERNAL_ERROR", "save config failed");
-                } else {
-                    g_config = next;
-                    apply_timezone();
-                    clear_pending_weather_request();
-                    if (g_wifi_connected.load()) {
-                        sync_time();
-                        update_weather();
-                    }
-                    publish_telemetry_if_connected();
-                    publish_cmd_ack(req_id, true, "DONE", "weather config updated");
-                }
-            }
-        }
-    } else if (type == "setWeatherTheme") {
-        if (payload_obj == nullptr) {
-            publish_cmd_ack(req_id, false, "BAD_PAYLOAD", "missing payload");
-        } else {
-            const std::string theme = json_string(payload_obj, "theme");
-            int parsed_theme = WEATHER_THEME_CLASSIC;
-            if (!parse_weather_theme(theme, &parsed_theme)) {
-                publish_cmd_ack(req_id, false, "BAD_PAYLOAD", "invalid weather theme");
-            } else {
-                DeviceConfig next = g_config;
-                next.weather_theme = weather_theme_to_string(parsed_theme);
-                const esp_err_t save_err = save_config(next);
-                if (save_err != ESP_OK) {
-                    publish_cmd_ack(req_id, false, "INTERNAL_ERROR", "save config failed");
-                } else {
-                    g_config = next;
-                    if (g_ui.weather_theme_picker_active) {
-                        g_ui.weather_theme_preview = parsed_theme;
-                        g_ui.weather_theme_original = parsed_theme;
-                    }
-                    publish_telemetry_if_connected();
-                    publish_cmd_ack(req_id, true, "DONE", "weather theme updated");
-                }
-            }
-        }
-    } else if (type == "reboot") {
-        schedule_restart();
-        publish_cmd_ack(req_id, true, "DONE", "reboot scheduled");
-    } else {
+    if (deskbuddy_ota_busy()) { publish_cmd_ack(req_id, false, "BUSY", "OTA task in progress"); return; }
+    if (!mqtt_protocol::supported_command(json_string(root.get(), "type"))) {
         publish_cmd_ack(req_id, false, "UNSUPPORTED_TYPE", "unsupported command for deskbuddy-v1");
+        return;
     }
-
-    cJSON_Delete(root);
+    const std::string accepted = build_cmd_ack(req_id, true, "ACCEPTED", "command queued");
+    if (accepted.empty()) {
+        publish_cmd_ack(req_id, false, "INTERNAL_ERROR", "cannot serialize command ack");
+        return;
+    }
+    const auto admission = g_command_inbox.reserve(req_id, payload, accepted);
+    if (admission.state == mqtt_protocol::AdmissionState::Busy) {
+        publish_cmd_ack(req_id, false, "BUSY", "command queue full");
+        return;
+    }
+    mqtt_enqueue_payload(g_mqtt.topic_ack, admission.ack, 1);
+    if (admission.state == mqtt_protocol::AdmissionState::Accepted) {
+        g_command_inbox.activate(req_id);
+    }
 }
 
+// 在主循环业务 worker 执行已接单命令；所有成功或失败路径保存同一 reqId 的最终回执。
+// 单个 NVS 值原子保存位置；写入失败时运行配置和旧天气请求都保持原状。
+esp_err_t save_location(const thing_model::Location &location)
+{
+    cJSON *object = cJSON_CreateObject();
+    if (!object) return ESP_ERR_NO_MEM;
+    const bool complete = cJSON_AddStringToObject(object, "city", location.city.c_str()) &&
+        cJSON_AddNumberToObject(object, "latitude", location.latitude) &&
+        cJSON_AddNumberToObject(object, "longitude", location.longitude) &&
+        cJSON_AddStringToObject(object, "timezone", location.timezone.c_str());
+    char *json = complete ? cJSON_PrintUnformatted(object) : nullptr; cJSON_Delete(object);
+    if (!json) return ESP_ERR_NO_MEM;
+    nvs_handle_t handle = 0;
+    esp_err_t error = nvs_open(kConfigNamespace, NVS_READWRITE, &handle);
+    if (error == ESP_OK) {
+        error = nvs_set_str(handle, "location_v1", json);
+        if (error == ESP_OK) error = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    cJSON_free(json); return error;
+}
+
+// 主循环执行属性写入和设备服务；配网保存一次性请求，整组位置先提交再作废旧天气。
+void execute_mqtt_command(const std::string &req_id, const std::string &payload)
+{
+    if (deskbuddy_ota_busy()) { complete_mqtt_command(req_id, false, "BUSY", "OTA task in progress"); return; }
+    if (g_restart_requested.load()) { complete_mqtt_command(req_id, false, "BUSY", "restart already scheduled"); return; }
+    auto command = mqtt_protocol::parse_object(payload);
+    if (!command) { complete_mqtt_command(req_id, false, "INTERNAL_ERROR", "cannot parse queued command"); return; }
+    cJSON *root = command.get();
+    const std::string type = json_string(root, "type");
+    cJSON *body = cJSON_GetObjectItemCaseSensitive(root, "payload");
+    if (type == "enterConfigMode") {
+        if (!mqtt_protocol::empty_service_payload(body)) {
+            complete_mqtt_command(req_id, false, "BAD_PAYLOAD", "enterConfigMode takes no parameters"); return;
+        }
+        const esp_err_t error = request_config_mode_on_restart(ConfigModeRequest::RemoteCommand);
+        if (error == ESP_OK) complete_mqtt_command(req_id, true, "DONE", "Wi-Fi setup scheduled; device will restart and go offline");
+        else complete_mqtt_command(req_id, false, error == ESP_ERR_INVALID_STATE ? "BUSY" : "INTERNAL_ERROR", "cannot schedule Wi-Fi setup");
+        return;
+    }
+    if (type == "reboot") {
+        schedule_restart(); complete_mqtt_command(req_id, true, "DONE", "reboot scheduled"); return;
+    }
+    const std::string identifier = json_string(body, "identifier");
+    cJSON *value = cJSON_GetObjectItemCaseSensitive(body, "value");
+    if (identifier == "brightness") {
+        int brightness = 0;
+        if (!mqtt_protocol::read_percent(value, &brightness)) { complete_mqtt_command(req_id, false, "BAD_PAYLOAD", "brightness must be an integer from 0 to 100"); return; }
+        apply_display_brightness(brightness);
+    } else if (identifier == "currentMood") {
+        int mood = MOOD_NORMAL;
+        if (!thing_model::read_mood(value, &mood)) { complete_mqtt_command(req_id, false, "BAD_PAYLOAD", "invalid currentMood"); return; }
+        set_current_mood(mood);
+    } else if (identifier == "currentPage") {
+        int page = PAGE_EMO;
+        if (!cJSON_IsString(value) || !parse_page(value->valuestring, &page)) { complete_mqtt_command(req_id, false, "BAD_PAYLOAD", "invalid currentPage"); return; }
+        g_ui.current_page = page; g_ui.last_page_switch = millis();
+    } else if (identifier == "weatherTheme") {
+        int theme = WEATHER_THEME_CLASSIC;
+        if (!cJSON_IsString(value) || !parse_weather_theme(value->valuestring, &theme)) { complete_mqtt_command(req_id, false, "BAD_PAYLOAD", "invalid weatherTheme"); return; }
+        DeviceConfig next = g_config; next.weather_theme = weather_theme_to_string(theme);
+        if (save_config(next) != ESP_OK) { complete_mqtt_command(req_id, false, "INTERNAL_ERROR", "save config failed"); return; }
+        g_config = next;
+        if (g_ui.weather_theme_picker_active) g_ui.weather_theme_preview = g_ui.weather_theme_original = theme;
+    } else if (identifier == "location") {
+        thing_model::Location location;
+        if (!thing_model::read_location(value, &location)) { complete_mqtt_command(req_id, false, "BAD_PAYLOAD", "location requires complete numeric coordinates and a supported IANA timezone"); return; }
+        DeviceConfig next = g_config;
+        next.city = location.city; next.latitude = std::to_string(location.latitude);
+        next.longitude = std::to_string(location.longitude); next.tz = location.timezone;
+        if (save_location(location) != ESP_OK) { complete_mqtt_command(req_id, false, "INTERNAL_ERROR", "save config failed"); return; }
+        g_config = next; apply_timezone(); clear_pending_weather_request();
+        // 清除旧位置缓存，防止 weatherReady=false 时 UI 仍显示另一位置的温度。
+        g_weather = {}; update_weather();
+    } else {
+        complete_mqtt_command(req_id, false, "BAD_PAYLOAD", "unknown or read-only property"); return;
+    }
+    // 完成回执先于普通遥测入队，避免状态上报占住命令结果；实际状态继续由遥测确认。
+    complete_mqtt_command(req_id, true, "DONE", "property applied");
+    publish_telemetry_if_connected();
+}
+
+// 暂存完整响应，限制队列容量；解析和天气状态更新由主循环完成。
+void queue_mqtt_response(const std::string &payload)
+{
+    const std::lock_guard<std::mutex> lock(g_response_mutex);
+    if (g_pending_responses.size() >= 3) {
+        ESP_LOGW(kTag, "mqtt response queue full; awaiting request timeout");
+        return;
+    }
+    g_pending_responses.push_back(payload);
+}
+
+// 主循环作为独立于 MQTT 任务的业务 worker，串行更新配置、天气和显示对象。
+void poll_mqtt_work()
+{
+    static unsigned last_revision = 0;
+    const unsigned revision = g_mqtt_connection_revision.load();
+    if (revision != last_revision) {
+        last_revision = revision;
+        clear_pending_weather_request();
+        if (g_mqtt_connected.load()) {
+            deskbuddy_ota_on_connected();
+            publish_telemetry();
+            if (g_wifi_connected.load() && weather_location_configured()) {
+                update_weather();
+            }
+        }
+    }
+
+    std::string response;
+    {
+        const std::lock_guard<std::mutex> lock(g_response_mutex);
+        if (!g_pending_responses.empty()) {
+            response = std::move(g_pending_responses.front());
+            g_pending_responses.pop_front();
+        }
+    }
+    if (!response.empty()) {
+        handle_mqtt_response(response);
+    }
+    std::string ota_command;
+    {
+        const std::lock_guard<std::mutex> lock(g_ota_request_mutex);
+        if (!g_ota_requests.empty()) { ota_command = std::move(g_ota_requests.front()); g_ota_requests.pop_front(); }
+    }
+    if (!ota_command.empty()) {
+        if (g_restart_requested.load()) {
+            auto pending = mqtt_protocol::parse_object(ota_command);
+            publish_cmd_ack(json_string(pending.get(), "reqId"), false, "BUSY", "reboot already scheduled");
+        } else deskbuddy_ota_receive(ota_command.data(), ota_command.size());
+    }
+    std::string req_id;
+    const std::string command = g_command_inbox.take(&req_id);
+    if (!command.empty()) {
+        execute_mqtt_command(req_id, command);
+    }
+}
+
+// MQTT 任务只维护连接标记、拼接消息和接单；所有业务状态变更交给主循环 worker。
 void mqtt_event_handler(void *, esp_event_base_t, int32_t event_id, void *event_data)
 {
     auto *event = static_cast<esp_mqtt_event_handle_t>(event_data);
     if (event == nullptr) {
         return;
     }
-
     switch (static_cast<esp_mqtt_event_id_t>(event_id)) {
     case MQTT_EVENT_CONNECTED:
-        g_mqtt.connected = true;
         g_mqtt_connected.store(true);
         ESP_LOGI(kTag, "mqtt connected");
         esp_mqtt_client_subscribe(g_mqtt.client, g_mqtt.topic_cmd.c_str(), 1);
         esp_mqtt_client_subscribe(g_mqtt.client, g_mqtt.topic_resp.c_str(), 1);
-        publish_telemetry();
-        if (g_wifi_connected.load() && weather_location_configured()) {
-            update_weather();
-        }
+        ++g_mqtt_connection_revision;
         break;
     case MQTT_EVENT_DISCONNECTED:
-        g_mqtt.connected = false;
         g_mqtt_connected.store(false);
-        clear_pending_weather_request();
+        g_mqtt_receiver.reset();
+        ++g_mqtt_connection_revision;
         ESP_LOGW(kTag, "mqtt disconnected");
         break;
     case MQTT_EVENT_PUBLISHED:
-        ESP_LOGI(kTag, "mqtt published ack: msg_id=%d", event->msg_id);
+        deskbuddy_ota_on_published(event->msg_id);
+        ESP_LOGI(kTag, "mqtt transport PUBACK: msg_id=%d", event->msg_id);
         break;
     case MQTT_EVENT_DATA: {
-        const std::string topic(event->topic, event->topic_len);
-        const std::string payload(event->data, event->data_len);
-        ESP_LOGI(kTag, "mqtt data on topic=%s", topic.c_str());
-        if (topic == g_mqtt.topic_cmd) {
-            handle_mqtt_command(payload);
-        } else if (topic == g_mqtt.topic_resp) {
-            handle_mqtt_response(payload);
+        if (event->topic_len < 0 || event->data_len < 0 || event->current_data_offset < 0 || event->total_data_len < 0) {
+            g_mqtt_receiver.reset();
+            ESP_LOGW(kTag, "mqtt data rejected: invalid fragment lengths");
+            break;
+        }
+        const auto state = g_mqtt_receiver.append(event->topic, event->topic_len, event->data,
+                                                  event->data_len, event->current_data_offset, event->total_data_len);
+        if (state == mqtt_protocol::ReceiveState::Rejected) {
+            ESP_LOGW(kTag, "mqtt data rejected: discontinuous or oversized payload (limit=%u)",
+                     static_cast<unsigned>(mqtt_protocol::kMaxMessageBytes));
+        } else if (state == mqtt_protocol::ReceiveState::Complete) {
+            if (g_mqtt_receiver.topic() == g_mqtt.topic_cmd) {
+                handle_mqtt_command(g_mqtt_receiver.message());
+            } else if (g_mqtt_receiver.topic() == g_mqtt.topic_resp) {
+                queue_mqtt_response(g_mqtt_receiver.message());
+            }
+            g_mqtt_receiver.reset();
         }
         break;
     }
@@ -1096,10 +1254,11 @@ void mqtt_event_handler(void *, esp_event_base_t, int32_t event_id, void *event_
     }
 }
 
+// 使用 NVS 一机一码通过 TLS 连接网关并校验证书链及主机名，失败时不降级明文。
 void start_mqtt()
 {
     if (!mqtt_config_ready(g_config)) {
-        ESP_LOGW(kTag, "mqtt disabled: host/deviceId/secret is missing or still placeholder");
+        ESP_LOGW(kTag, "mqtt disabled: invalid TLS endpoint or missing device identity/secret");
         return;
     }
     if (g_mqtt.client != nullptr) {
@@ -1108,10 +1267,12 @@ void start_mqtt()
     }
 
     build_mqtt_topics();
-    g_mqtt.broker_uri = "mqtt://" + g_factory_mqtt.host + ":" + std::to_string(g_factory_mqtt.port);
+    g_mqtt.broker_uri = mqtt_protocol::tls_broker_uri(g_factory_mqtt.host, g_factory_mqtt.port);
 
     esp_mqtt_client_config_t mqtt_cfg = {};
     mqtt_cfg.broker.address.uri = g_mqtt.broker_uri.c_str();
+    mqtt_cfg.broker.verification.crt_bundle_attach = esp_crt_bundle_attach;
+    mqtt_cfg.broker.verification.skip_cert_common_name_check = false;
     mqtt_cfg.credentials.client_id = g_factory_mqtt.device_id.c_str();
     mqtt_cfg.credentials.username = g_factory_mqtt.device_id.c_str();
     mqtt_cfg.credentials.authentication.password = g_factory_mqtt.secret.c_str();
@@ -1213,7 +1374,9 @@ bool connect_station(const DeviceConfig &config)
         ESP_LOGE(kTag, "cannot connect: ssid byte length exceeds ESP32 limit");
         return false;
     }
-    copy_to_buffer(reinterpret_cast<char *>(wifi_config.sta.password), sizeof(wifi_config.sta.password), config.pass);
+    if (config.pass.size() > sizeof(wifi_config.sta.password)) return false;
+    // 64 位十六进制 PSK 可占满字段，不能用预留结尾零的字符串拷贝截断。
+    std::memcpy(wifi_config.sta.password, config.pass.data(), config.pass.size());
     wifi_config.sta.pmf_cfg.capable = true;
     wifi_config.sta.pmf_cfg.required = false;
 
@@ -1238,65 +1401,118 @@ bool connect_station(const DeviceConfig &config)
     return false;
 }
 
-std::string build_config_page_html()
-{
-    std::string html =
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-        "<title>DeskBuddy Config</title><style>"
-        "body{font-family:sans-serif;max-width:420px;margin:30px auto;padding:24px;background:#0c1929;color:#e8f4fc;}"
-        "h1{color:#5ba3f5;margin-bottom:8px;}input{width:100%;padding:10px;margin:6px 0;border:1px solid #2d4a6f;border-radius:6px;"
-        "box-sizing:border-box;background:#1a2d47;color:#e8f4fc;}button{width:100%;padding:12px;background:#3498db;color:#fff;border:none;"
-        "border-radius:6px;font-size:16px;cursor:pointer;margin-top:16px;}label{display:block;margin-top:14px;color:#8ab4e8;font-size:14px;}"
-        ".section{margin-top:20px;padding-top:16px;border-top:1px solid #1e3a5f;}.section-title{color:#5ba3f5;font-size:13px;margin-bottom:8px;}"
-        "</style></head><body><h1>DeskBuddy Setup</h1><form action=\"/save\" method=\"POST\" accept-charset=\"UTF-8\">"
-        "<label>WiFi SSID</label><input name=\"ssid\" placeholder=\"Your WiFi name\" value=\"";
-    html += html_escape(g_config.ssid);
-    html += "\"><label>WiFi Password</label><input name=\"pass\" type=\"password\" placeholder=\"WiFi password\">";
-    html += "<div class=\"section\"><div class=\"section-title\">Weather (Server Sync)</div>"
-            "<label>Location Name (Optional)</label><input name=\"city\" placeholder=\"e.g. Shenzhen\" value=\"";
-    html += html_escape(g_config.city);
-    html += "\"><label>Latitude</label><input name=\"latitude\" placeholder=\"e.g. 22.5431\" value=\"";
-    html += html_escape(g_config.latitude);
-    html += "\"><label>Longitude</label><input name=\"longitude\" placeholder=\"e.g. 114.0579\" value=\"";
-    html += html_escape(g_config.longitude);
-    html += "\"></div><div class=\"section\"><div class=\"section-title\">Time</div>"
-            "<label>Timezone</label><input name=\"tz\" placeholder=\"e.g. Asia/Shanghai\" value=\"";
-    html += html_escape(g_config.tz);
-    html += "\"></div><button type=\"submit\">Save &amp; Reboot</button></form></body></html>";
-    return html;
-}
-
+// 按 128×64 单色面板显示两步配网引导；保持完整名称与口令，避免底部中文溢出屏幕。
 void draw_config_screen()
 {
     ESP_LOGI(kTag, "drawing config screen");
     g_display.clear_display();
-    draw_tiny_text(0, 0, "配置模式", 1, 1);
-    draw_tiny_text(0, 18, "连接热点：", 1, 1);
-    draw_tiny_text(0, 27, kConfigApSsid, 1, 1);
-    draw_tiny_text(0, 40, "打开 192.168.4.1", 1, 1);
+    for (int radius : {4, 8, 12}) {
+        for (int dx = -radius; dx <= radius; ++dx) {
+            if (std::abs(dx) * 4 > radius * 3) continue;
+            const int dy = static_cast<int>(std::round(std::sqrt(radius * radius - dx * dx)));
+            g_display.draw_pixel(static_cast<int16_t>(31 + dx), static_cast<int16_t>(13 - dy), 1);
+        }
+    }
+    g_display.fill_circle(31, 14, 1, 1);
+    draw_tiny_text(48, 0, "1 连热点", 1, 1);
+    draw_tiny_text(static_cast<int16_t>((kScreenWidth - tiny_text_width(kConfigApSsid)) / 2), 16, kConfigApSsid, 1, 1);
+    const std::string password = std::string("密码:") + kConfigApPass;
+    draw_tiny_text(static_cast<int16_t>((kScreenWidth - tiny_text_width(password)) / 2), 24, password, 1, 1);
+    g_display.fill_round_rect(20, 37, 88, 12, 3, 1);
+    const std::string address = "192.168.4.1";
+    draw_tiny_text(static_cast<int16_t>((kScreenWidth - tiny_text_width(address)) / 2), 39, address, 0, 1);
+    const std::string hint = "2 浏览器访问地址";
+    draw_tiny_text(static_cast<int16_t>((kScreenWidth - tiny_text_width(hint)) / 2), 51, hint, 1, 1);
     g_display.display();
 }
 
+// 返回固件内置的离线配网页，不注入密码或设备身份，也不依赖外部字体和脚本。
 esp_err_t handle_config_root(httpd_req_t *req)
 {
     ESP_LOGI(kTag, "http GET /");
-    const std::string html = build_config_page_html();
     httpd_resp_set_type(req, "text/html; charset=utf-8");
-    return httpd_resp_send(req, html.c_str(), static_cast<int>(html.size()));
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, _binary_wifi_setup_html_start,
+        static_cast<ssize_t>(_binary_wifi_setup_html_end - _binary_wifi_setup_html_start));
 }
 
+// 返回本地配网错误说明，状态码使手机页面保留表单并支持修改后重试。
+static esp_err_t config_error(httpd_req_t *req, const char *status, const char *message)
+{
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    return httpd_resp_sendstr(req, message);
+}
+
+// 在 AP+STA 模式扫描 2.4 GHz 网络，保留手机热点连接；结果按信号排序并去重。
+esp_err_t handle_config_scan(httpd_req_t *req)
+{
+    if (!g_ui.in_config_mode) return config_error(req, "403 Forbidden", "请先进入配网模式。");
+    wifi_scan_config_t scan = {};
+    scan.scan_time.active.min = 60;
+    scan.scan_time.active.max = 120;
+    if (esp_wifi_scan_start(&scan, true) != ESP_OK) {
+        esp_wifi_clear_ap_list();
+        return config_error(req, "503 Service Unavailable", "扫描暂不可用，请重试或手动输入网络名称。");
+    }
+    uint16_t count = 32;
+    std::vector<wifi_ap_record_t> records(count);
+    if (esp_wifi_scan_get_ap_records(&count, records.data()) != ESP_OK) {
+        esp_wifi_clear_ap_list();
+        return config_error(req, "503 Service Unavailable", "无法读取扫描结果，请重试。");
+    }
+    records.resize(count);
+    std::sort(records.begin(), records.end(), [](const auto &left, const auto &right) { return left.rssi > right.rssi; });
+    mqtt_protocol::Json result(cJSON_CreateArray(), cJSON_Delete);
+    if (!result) return config_error(req, "500 Internal Server Error", "设备内存不足，请稍后重试。");
+    std::vector<std::string> seen;
+    for (const auto &record : records) {
+        size_t size = 0;
+        while (size < sizeof(record.ssid) && record.ssid[size] != 0) ++size;
+        const std::string ssid(reinterpret_cast<const char *>(record.ssid), size);
+        if (ssid.empty() || ssid == kConfigApSsid || std::find(seen.begin(), seen.end(), ssid) != seen.end()) continue;
+        mqtt_protocol::Json network(cJSON_CreateObject(), cJSON_Delete);
+        if (!network || !cJSON_AddStringToObject(network.get(), "ssid", ssid.c_str()) ||
+            !cJSON_AddNumberToObject(network.get(), "rssi", record.rssi) ||
+            !cJSON_AddNumberToObject(network.get(), "signalLevel", wifi_signal_level(record.rssi)) ||
+            !cJSON_AddBoolToObject(network.get(), "secured", record.authmode != WIFI_AUTH_OPEN) ||
+            !cJSON_AddItemToArray(result.get(), network.get())) {
+            return config_error(req, "500 Internal Server Error", "设备内存不足，请稍后重试。");
+        }
+        network.release();
+        seen.push_back(ssid);
+    }
+    char *json = cJSON_PrintUnformatted(result.get());
+    if (!json) return config_error(req, "500 Internal Server Error", "无法生成扫描结果。");
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    const esp_err_t sent = httpd_resp_sendstr(req, json);
+    cJSON_free(json);
+    return sent;
+}
+
+// 配网仅接收联网字段，先校验再保存；保留终端配置、出厂身份与 OTA 信任信息。
 esp_err_t handle_config_save(httpd_req_t *req)
 {
+    if (deskbuddy_ota_busy()) {
+        httpd_resp_set_status(req, "409 Conflict"); return httpd_resp_sendstr(req, "OTA recovery pending; maintenance required before changing configuration");
+    }
+
     ESP_LOGI(kTag, "http POST /save content_len=%d", req->content_len);
+    if (req->content_len <= 0 || req->content_len > 1024) {
+        return config_error(req, "400 Bad Request", "配网内容为空或过长。");
+    }
     std::string body;
     body.resize(static_cast<size_t>(req->content_len));
 
     int total_received = 0;
+    int timeouts = 0;
     while (total_received < req->content_len) {
         const int received = httpd_req_recv(req, body.data() + total_received, req->content_len - total_received);
         if (received <= 0) {
             if (received == HTTPD_SOCK_ERR_TIMEOUT) {
-                continue;
+                if (++timeouts < 3) continue;
+                return config_error(req, "408 Request Timeout", "接收超时，请重新提交。");
             }
             return ESP_FAIL;
         }
@@ -1304,41 +1520,34 @@ esp_err_t handle_config_save(httpd_req_t *req)
     }
 
     const auto pairs = parse_form_urlencoded(body);
+    int ssid_fields = 0, password_fields = 0;
+    for (const auto &pair : pairs) {
+        if (pair.first == "ssid") ++ssid_fields;
+        else if (pair.first == "pass") ++password_fields;
+        else return config_error(req, "400 Bad Request", "配网页只接受 Wi-Fi 名称和密码。");
+    }
+    if (ssid_fields != 1 || password_fields != 1) return config_error(req, "400 Bad Request", "Wi-Fi 字段缺失或重复。");
     DeviceConfig next = g_config;
-    next.ssid = get_form_value(pairs, "ssid");
-    next.pass = get_form_value(pairs, "pass");
-    next.city = get_form_value(pairs, "city");
-    next.latitude = get_form_value(pairs, "latitude");
-    next.longitude = get_form_value(pairs, "longitude");
-    next.tz = get_form_value(pairs, "tz");
-
-    if (next.pass.empty()) {
-        next.pass = g_config.pass;
-    }
-
-    if (next.ssid.empty()) {
-        httpd_resp_set_status(req, "400 Bad Request");
-        httpd_resp_set_type(req, "text/plain");
-        return httpd_resp_sendstr(req, "SSID required");
-    }
+    std::string error;
+    if (!set_wifi_credentials(&next, get_form_value(pairs, "ssid"), get_form_value(pairs, "pass"), &error))
+        return config_error(req, "400 Bad Request", error.c_str());
 
     const esp_err_t save_err = save_config(next);
     if (save_err != ESP_OK) {
-        httpd_resp_set_status(req, "500 Internal Server Error");
-        httpd_resp_set_type(req, "text/plain");
-        return httpd_resp_sendstr(req, "Save failed");
+        return config_error(req, "500 Internal Server Error", "保存失败，请稍后重试。");
     }
 
     g_config = next;
-    httpd_resp_set_type(req, "text/html");
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
     const esp_err_t send_err = httpd_resp_sendstr(
         req,
-        "<html><body style='font-family:sans-serif;background:#0c1929;color:#e8f4fc;padding:40px;'>"
-        "<h2 style='color:#5ba3f5'>Saved!</h2><p>Rebooting in 2 seconds...</p></body></html>");
+        "<!doctype html><html lang='zh-CN'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<body style='font:16px/1.5 system-ui;padding:24px'><h1>Wi-Fi 已保存</h1><p>设备正在重启并连接网络，你可以关闭此页面。</p></body></html>");
     schedule_restart();
     return send_err;
 }
 
+// 注册离线配网、附近网络扫描与凭据保存入口；服务器仅随配网模式启动。
 void start_http_server()
 {
     if (g_http_server != nullptr) {
@@ -1356,6 +1565,12 @@ void start_http_server()
     root.handler = handle_config_root;
     ESP_ERROR_CHECK(httpd_register_uri_handler(g_http_server, &root));
 
+    httpd_uri_t scan = {};
+    scan.uri = "/scan";
+    scan.method = HTTP_GET;
+    scan.handler = handle_config_scan;
+    ESP_ERROR_CHECK(httpd_register_uri_handler(g_http_server, &scan));
+
     httpd_uri_t save = {};
     save.uri = "/save";
     save.method = HTTP_POST;
@@ -1364,6 +1579,7 @@ void start_http_server()
     ESP_LOGI(kTag, "http config server started");
 }
 
+// 启动手机连接的热点和用于扫描的 STA，显示小屏引导，不自动连接旧网络。
 void start_config_portal(const char *reason)
 {
     ESP_LOGW(kTag, "entering config portal mode");
@@ -1373,7 +1589,7 @@ void start_config_portal(const char *reason)
     stop_mqtt();
     stop_wifi_safely();
 
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_AP));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
     wifi_config_t ap_config = {};
     copy_to_buffer(reinterpret_cast<char *>(ap_config.ap.ssid), sizeof(ap_config.ap.ssid), kConfigApSsid);
     copy_to_buffer(reinterpret_cast<char *>(ap_config.ap.password), sizeof(ap_config.ap.password), kConfigApPass);
@@ -1394,6 +1610,7 @@ void start_config_portal(const char *reason)
 
     start_http_server();
     draw_config_screen();
+    ESP_LOGI(kTag, "CONFIG_PORTAL_READY: DeskBuddy-Setup http://192.168.4.1");
 }
 
 std::string json_string(cJSON *obj, const char *name)
@@ -1425,20 +1642,7 @@ bool local_time_ready(struct tm *out_time)
     return true;
 }
 
-std::string resolve_posix_timezone(const std::string &timezone)
-{
-    if (timezone.empty()) {
-        return "UTC0";
-    }
-
-    for (const auto &alias : kAliases) {
-        if (timezone == alias.iana) {
-            return alias.posix;
-        }
-    }
-    return timezone;
-}
-
+// 应用显式时区或北京时间默认规则，供本地时钟和终端下发的位置配置共同使用。
 void apply_timezone()
 {
     const std::string tz = resolve_posix_timezone(g_config.tz);
@@ -1467,8 +1671,10 @@ bool sync_time()
     return false;
 }
 
+// 天气可更新固定表情，但不能覆盖用户选择的随心模式。
 void update_mood_based_on_weather()
 {
+    if (g_eyes.mood.selected() == MOOD_RANDOM) return;
     int mood = MOOD_NORMAL;
     if (g_weather.weather_main == "Clear") {
         mood = MOOD_HAPPY;
@@ -1481,7 +1687,7 @@ void update_mood_based_on_weather()
     } else if (g_weather.temperature < 5.0F) {
         mood = MOOD_SLEEPY;
     }
-    g_eyes.current_mood = mood;
+    set_current_mood(mood);
 }
 
 std::string build_weather_req_id()
@@ -1563,7 +1769,7 @@ void mark_weather_refresh_failed(const char *stage, int status_code, const char 
 
 bool parse_weather_response_payload(cJSON *payload_obj, WeatherData *next_weather)
 {
-    if (!cJSON_IsObject(payload_obj) || next_weather == nullptr) {
+    if (!thing_model::valid_weather(payload_obj) || next_weather == nullptr) {
         ESP_LOGW(
             kTag,
             "weather payload parse failed: payloadIsObject=%s nextWeather=%s",
@@ -1607,10 +1813,6 @@ bool parse_weather_response_payload(cJSON *payload_obj, WeatherData *next_weathe
     std::array<ForecastDay, 3> next_forecast = {};
     const int day_count = cJSON_GetArraySize(days);
     const int consume_count = std::min(day_count, static_cast<int>(next_forecast.size()));
-    if (consume_count <= 0) {
-        ESP_LOGW(kTag, "weather payload has no forecast days: dayCount=%d", day_count);
-        return false;
-    }
 
     for (int i = 0; i < consume_count; ++i) {
         cJSON *entry = cJSON_GetArrayItem(days, i);
@@ -1677,27 +1879,30 @@ bool parse_weather_response_payload(cJSON *payload_obj, WeatherData *next_weathe
     next_weather->weather_desc = to_display_text(weather_desc_item->valuestring);
     next_weather->forecast = next_forecast;
     next_weather->has_current = true;
-    next_weather->has_forecast = true;
+    next_weather->has_forecast = consume_count > 0;
     next_weather->stale = false;
     next_weather->status_line = "OK";
     return true;
 }
 
+// 在业务 worker 中按 reqId 匹配天气响应；平台 ts 可为字符串，设备无需转换它参与匹配。
 void handle_mqtt_response(const std::string &payload)
 {
-    ESP_LOGI(kTag, "weather resp raw payload: %s", payload.c_str());
-    cJSON *root = cJSON_ParseWithLength(payload.c_str(), payload.size());
+    ESP_LOGI(kTag, "weather resp received: bytes=%u", static_cast<unsigned>(payload.size()));
+    auto response = mqtt_protocol::parse_object(payload);
+    cJSON *root = response.get();
     if (root == nullptr) {
         ESP_LOGW(kTag, "mqtt resp ignored: invalid json");
         return;
     }
 
-    const int schema_version = static_cast<int>(json_number(root, "schemaVersion", -1));
+    cJSON *schema_item = cJSON_GetObjectItemCaseSensitive(root, "schemaVersion");
+    const bool schema_valid = cJSON_IsNumber(schema_item) && schema_item->valuedouble == 1;
+    const int schema_version = schema_valid ? 1 : -1;
     const std::string type = json_string(root, "type");
     const std::string req_id = json_string(root, "reqId");
-    if (schema_version != 1 || type != "getWeather" || req_id.empty()) {
+    if (schema_version != 1 || !mqtt_protocol::valid_envelope(root) || type != "getWeather" || req_id.empty()) {
         ESP_LOGI(kTag, "mqtt resp ignored: schema=%d type='%s' reqId='%s'", schema_version, type.c_str(), req_id.c_str());
-        cJSON_Delete(root);
         return;
     }
 
@@ -1706,7 +1911,6 @@ void handle_mqtt_response(const std::string &payload)
             g_mqtt.weather_req_pending ? "true" : "false",
             g_mqtt.weather_req_id.c_str(),
             req_id.c_str());
-        cJSON_Delete(root);
         return;
     }
 
@@ -1720,7 +1924,6 @@ void handle_mqtt_response(const std::string &payload)
             cJSON_IsBool(ok_item) ? "ok" : "bad",
             cJSON_IsString(code_item) ? "ok" : "bad",
             cJSON_IsObject(payload_obj) ? "true" : "false");
-        cJSON_Delete(root);
         mark_weather_refresh_failed("parse", -50, "RESP PARSE");
         return;
     }
@@ -1735,14 +1938,12 @@ void handle_mqtt_response(const std::string &payload)
         code.c_str(),
         millis() - g_mqtt.weather_req_sent_at);
     if (!ok) {
-        cJSON_Delete(root);
         mark_weather_refresh_failed("response", weather_response_status_code(code), "RESP FAIL");
         return;
     }
 
     WeatherData next_weather = g_weather;
     if (!parse_weather_response_payload(payload_obj, &next_weather)) {
-        cJSON_Delete(root);
         mark_weather_refresh_failed("parse", -51, "RESP PARSE");
         return;
     }
@@ -1759,7 +1960,6 @@ void handle_mqtt_response(const std::string &payload)
         g_weather.humidity,
         g_weather.weather_main.c_str(),
         g_weather.has_forecast ? "true" : "false");
-    cJSON_Delete(root);
 }
 
 void poll_weather_request_timeout()

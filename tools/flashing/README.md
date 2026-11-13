@@ -1,6 +1,8 @@
 # Windows 小白一键烧录方案
 
-这个目录提供一个适合 Windows 用户的“一键烧录包”模板。
+这个目录提供一个适合 Windows 用户的“一键烧录包”模板。当前硬件型号为 `CB-DPT-001`，芯片为 `ESP32-C3`、Flash 为 4 MB；设备 SN 和官网产品短名仍使用 `deskbuddy-v1`。
+
+官网后台及出厂 NVS 的 MQTT 主机填写 `mqtt.cubee.chat`，端口填写 `8883`。当前固件仅使用 TLS，校验证书链与主机名；旧明文构建须替换为重建后的发布包。
 
 ## 推荐交付方式
 
@@ -14,6 +16,7 @@ Cubee-deskbuddy-v1-000011/
     bootloader.bin
     partition-table.bin
     app.bin
+    ota_data_initial.bin
     factory_nvs.bin
   tools/
     runtime/
@@ -27,7 +30,8 @@ Cubee-deskbuddy-v1-000011/
 
 - `bootloader.bin` -> `0x0`
 - `partition-table.bin` -> `0x8000`
-- `app.bin` -> `0x10000`
+- `ota_data_initial.bin` -> `0x10000`
+- `app.bin` -> `0x20000`
 - `factory_nvs.bin` -> `0xD000`
 
 ## 使用方式
@@ -44,6 +48,7 @@ Cubee-deskbuddy-v1-000011/
 - `build/bootloader/bootloader.bin`
 - `build/partition_table/partition-table.bin`
 - `build/deskpetv1.bin`
+- `build/ota_data_initial.bin`
 - `tools/factory_nvs/output/bin/<device_id>.bin`
 
 可以直接执行：
@@ -64,6 +69,7 @@ tools/flashing/package/deskbuddy-v1-000011/
     bootloader.bin
     partition-table.bin
     app.bin
+    ota_data_initial.bin
     factory_nvs.bin
   tools/
     runtime/
@@ -121,7 +127,7 @@ tools/flashing/package/deskbuddy-v1-000011/tools/runtime/
 如果你想用指定的 Python 运行时目录，也可以这样：
 
 ```powershell
-python tools\flashing\attach_runtime_to_package.py --device-id deskbuddy-v1-000011 --python-env "C:\Users\LiChennan\.espressif\python_env\idf5.5_py3.11_env"
+python tools\flashing\attach_runtime_to_package.py --device-id deskbuddy-v1-000011 --python-env "$env:USERPROFILE\.espressif\python_env\idf5.5_py3.11_env"
 ```
 
 ## 依赖
@@ -136,7 +142,7 @@ python tools\flashing\attach_runtime_to_package.py --device-id deskbuddy-v1-0000
 
 如果你准备把“轻量版烧录包”发给已经有一定基础的用户，请一并附带：
 
-- [README-轻量版环境准备.txt](C:/Users/LiChennan/esp/deskpet/deskpetv1/tools/flashing/README-轻量版环境准备.txt)
+- [README-轻量版环境准备.txt](README-轻量版环境准备.txt)
 
 这份说明会指导用户：
 
@@ -147,3 +153,5 @@ python tools\flashing\attach_runtime_to_package.py --device-id deskbuddy-v1-0000
 官方参考文档：
 
 - [esptool Installation](https://docs.espressif.com/projects/esptool/en/latest/esp32/installation.html)
+
+旧单 factory 分区首次迁移需要 USB 更新 bootloader 和分区表，并清除新的 OTA 元数据区域。详见 [OTA 接入与迁移](../../doc/OTA接入与迁移.md)。普通 USB 重刷不得用于尚未终结的 OTA 任务。
