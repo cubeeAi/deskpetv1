@@ -99,7 +99,6 @@ Desktop.ini
 *.sln.docstates
 .vscode/settings.json
 
-# Local agent state and website editorial drafts
+# Local agent state
 /.agents/
 /.sisyphus/
-/doc/官网/*.md

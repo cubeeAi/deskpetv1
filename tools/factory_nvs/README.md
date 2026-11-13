@@ -51,7 +51,8 @@ python tools\factory_nvs\generate_factory_nvs_from_excel.py `
 ```powershell
 python tools\factory_nvs\generate_factory_nvs_from_excel.py `
   --excel "C:\path\to\licenses-deskbuddy-v1.xlsx" `
-  --idf-path "C:\Espressif\frameworks\esp-idf-v5.5.1"
+  --mqtt-host "mqtt.cubee.chat" `
+  --idf-path "C:\Espressif\frameworks\esp-idf-v5.5.3"
 ```
 
 ## 输出的 NVS 键
@@ -64,7 +65,7 @@ python tools\factory_nvs\generate_factory_nvs_from_excel.py `
 - `mqtt_secret`
 - `product_key`
 
-固件启动时会优先从 `factory_nvs/factory_cfg` 读取这些键；如果读不到，才会 fallback 到编译期默认值。
+固件启动时会优先从 `factory_nvs/factory_cfg` 读取这些键；缺少时使用编译期默认值。默认 secret 是占位符，没有真实设备密钥时禁用 MQTT。其他产品的 `product_key` 会禁用该出厂身份，不能用更改型号的方式绕过产品校验。
 
 ## 分区要求
 
@@ -76,7 +77,7 @@ python tools\factory_nvs\generate_factory_nvs_from_excel.py `
 
 如果你修改了分区大小，生成脚本里的 `--size` 也要同步调整。
 
-生成器会将有效 NVS 数据按 `--size` 补齐为擦除态 `0xFF`。新版 SDK 对只读 NVS 可能只输出已用页，补齐后 USB 烧录覆盖整个专用分区，避免上次烧录的剩余页影响设备身份。超出分区容量或未按 `0x1000` 页对齐的产物拒绝打包。
+生成器会将有效 NVS 数据按 `--size` 补齐为擦除态 `0xFF`。只读 NVS 生成结果可能只包含已用页，补齐后 USB 烧录覆盖整个专用分区，避免上次烧录的剩余页影响设备身份。生成大小必须按 `0x1000` 对齐，数据为空、未按页对齐或超出指定大小时生成失败。当前打包工具核对公共固件地址与应用大小，出厂 BIN 应使用本生成器输出，并与分区表中的 `0x2000` 大小对应。
 
 ## 一机一码与 OTA
 
@@ -86,4 +87,4 @@ Excel 的设备密钥是本机 MQTT 登录凭据，与 OTA 的 ECDSA 签名密�
 
 本地完整烧录包包含对应设备的 `factory_nvs.bin`，只用于该设备，USB 烧录会写入包内凭据。不得用同一设备包烧录其他设备。CSV 与 BIN 均含敏感信息，保存在 Git 忽略的输出目录，不加入公用 OTA 包。
 
-公用 OTA 文件只包含目标版本的原始应用，以及用于验签的公开公钥；不包含 Excel、出厂 NVS、设备 secret 或签名私钥。设备升级只写非活动应用槽，保留原出厂身份及设备密钥。后续发布仍须遵守 [OTA 兼容规则](../../doc/OTA接入与迁移.md#后续版本可升级性)，不能通过应用 OTA 更改出厂分区位置。
+公用 OTA 产物是目标版本的原始应用 `.bin`，镜像内置公开验签公钥；不包含 Excel、出厂 NVS、设备 secret 或签名私钥。设备升级只写非活动应用槽，保留原出厂身份及设备密钥。后续发布仍须遵守 [OTA 兼容规则](../../doc/OTA接入与迁移.md#后续版本可升级性)，不能通过应用 OTA 更改出厂分区位置。

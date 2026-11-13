@@ -1,6 +1,6 @@
 # DeskBuddy V1 固件物模型
 
-产品标识 `CBDBTHKJHOJH`，硬件型号 `deskbuddy-v1`，ESP32-C3 / 128×64 OLED / 触摸输入。平台导入合同的本地副本为 [deskbuddy-v1-thing-model.json](deskbuddy-v1-thing-model.json)，包含 16 个属性、3 个服务、4 个事件，5 个属性可写。
+产品标识为 `CBDBTHKJHOJH`，硬件型号为 `CB-DPT-001`，硬件是 ESP32-C3 / 128×64 OLED / 触摸输入。`deskbuddy-v1` 用作项目和文件短名；实际身份常量见 [deskbuddy_identity.h](../main/services/ota/deskbuddy_identity.h)。平台导入定义为 [deskbuddy-v1-thing-model.json](deskbuddy-v1-thing-model.json)，包含 16 个属性、3 个服务、4 个事件，5 个属性可写。
 
 ## 属性
 
@@ -50,9 +50,9 @@
 | enterConfigMode | CLOUD_TO_DEVICE | cmd → cmd/ack，无参数，保存一次性配网请求并安排重启；保留 Wi-Fi、位置与出厂身份 |
 | getWeather | DEVICE_TO_CLOUD | req → resp，设备向云端查询天气，不接受该类型下行命令 |
 
-三个服务均为 async。平台当前 DTO 若尚未保留 direction，应按上述方向限制入口，不能将 getWeather 配成下行规则动作。
+三个服务均为 `async`。`direction` 表示实际调用方向，`getWeather` 不能作为设备下行控制动作。
 
-`enterConfigMode` 的服务定义见 [单服务 TSL](enter-config-mode-service.json)。调用载荷允许省略或空对象；其他类型及未知参数返回 BAD_PAYLOAD。ACCEPTED 表示接单，DONE 表示一次性请求已保存并安排约 1.5 秒后的重启，不证明配网页已打开或重新联网。OTA 执行中或已有重启请求时返回 BUSY，保存失败返回 INTERNAL_ERROR，不重启。设备进入配网后暂时离线，离线设备不能接收远程调用。
+`enterConfigMode` 的定义包含在 [完整物模型 JSON](deskbuddy-v1-thing-model.json) 的 `services` 中。调用载荷允许省略或空对象；其他类型及未知参数返回 BAD_PAYLOAD。ACCEPTED 表示接单，DONE 表示一次性请求已保存并安排约 1.5 秒后的重启，不证明配网页已打开或重新联网。OTA 执行中或已有重启请求时返回 BUSY，保存失败返回 INTERNAL_ERROR，不重启。设备进入配网后暂时离线，离线设备不能接收远程调用。
 
 ```json
 {"schemaVersion":1,"type":"enterConfigMode","reqId":"config-1","ts":"1791072000","payload":{}}
@@ -68,7 +68,7 @@ getWeather 请求 payload 仍平铺 city、latitude、longitude、timezone。响
 
 版本从 ESP-IDF 实际运行镜像读取。versionInfo 包含 schemaVersion=1、hardware、boot、完整 modules 数组和 UTC reportedAt；本产品仅一个 MAIN/FIRMWARE 模块。sha256 包含原始 app.bin 尾部摘要，与平台上传文件一致；bootId 每次启动更新，MQTT 重连保持不变。
 
-顶层 version 已移除，firmwareVersion 仅为 MQTT 网关公共字段。校时前不生成 versionInfo；OTA 恢复进度先以 QoS 1 补报，再发布实际版本。普通 40 秒遥测在恢复报告结束前省略 versionInfo，避免抢先确认 OTA。能力、信任公钥、分区和首次 USB 迁移见 [OTA 接入与迁移](OTA接入与迁移.md)。
+`firmwareVersion` 是固件填充的网关公共元数据，不是本表的普通业务属性；完整版本使用 `versionInfo`，没有顶层 `version`。校时前不生成 `versionInfo`。普通遥测使用 QoS 0，OTA 报告门禁就绪后可附带完整版本；OTA worker 的独立版本快照使用 QoS 1，按传输顺序先补报进度再发送版本。该顺序不保证平台跨 Topic 的业务处理顺序。能力、信任公钥、分区和首次 USB 迁移见 [OTA 接入与迁移](OTA接入与迁移.md)。
 
 ## 事件与 MQTT
 

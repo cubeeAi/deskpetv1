@@ -1,6 +1,6 @@
 # DeskBuddy MQTT 固件对接
 
-本文件定义 `deskbuddy-v1` 固件与 Cubee `mqtt-gateway` 的对接方式。服务端协议来源为 Cubee 平台仓库的 `doc/MQTT通讯文档.md`，产品能力见 [DeskBuddy 物模型](deskbuddy-v1的物模型文档.md)。
+本文说明当前 DeskBuddy 固件的 MQTT 连接、消息和回执行为。产品标识为 `CBDBTHKJHOJH`，硬件型号为 `CB-DPT-001`；属性、服务与事件见 [产品物模型](deskbuddy-v1的物模型文档.md)，文档入口见 [文档导航](README.md)。
 
 ## 1. 连接与身份
 
@@ -13,11 +13,11 @@
 | Password | `mqtt_secret`，即注册时分配的设备 secret |
 | 传输 | `mqtts://`，通过 ESP-IDF CA 证书集合校验证书链及主机名 |
 
-一机一码参数优先从量产 NVS 读取，参见 [量产烧录方案](ESP32_NVS量产烧录方案.md)。没有真实 secret 时禁用 MQTT；真实密钥不得写进源码或日志。设备身份最多 128 字节，不得包含 `/`、`+`、`#`、空白或控制字符，端口必须在 1～65535 内。
+一机一码参数优先从只读出厂 NVS 读取，参见 [Factory NVS 工具](../tools/factory_nvs/README.md)。没有真实 secret 时禁用 MQTT；真实密钥不得写进源码或日志。设备身份最多 128 字节，不得包含 `/`、`+`、`#`、空白或控制字符，端口必须在 1～65535 内。
 
 主机字段只填写域名或 IPv4，不填写协议、端口、用户信息或路径。旧库存 NVS 的 `43.153.134.2:1883`、`mqtt.cubee.chat:1883` 在内存中映射到 `mqtts://mqtt.cubee.chat:8883`，不改写只读分区及设备身份。其他 1883 入口拒绝连接；自定义端口也始终使用 TLS。证书链、域名或有效期校验失败时不跳过校验、不退回明文。冷启动先进行 SNTP 校时；校时超时后 MQTT 保持安全重试，错误日期可能暂时阻止连接。
 
-Core/Gateway 负责租户路由、签名连接上下文、内部服务鉴权及命令投递租约。设备 MQTT 报文不携带 `deliveryLease`、内部 token 或租户签名。
+设备 MQTT 报文不携带 `deliveryLease`、内部 token 或租户签名；平台内部路由与鉴权不属于设备信封。
 
 ## 2. Topic 与 QoS
 
@@ -25,16 +25,20 @@ Core/Gateway 负责租户路由、签名连接上下文、内部服务鉴权及�
 | --- | --- | --- |
 | 订阅 | `cubee/{deviceId}/cmd` | 1 |
 | 订阅 | `cubee/{deviceId}/resp` | 1 |
-| 发布 | `cubee/{deviceId}/telemetry` | 0 |
+| 发布 | `cubee/{deviceId}/telemetry` | 普通遥测为 0，OTA 独立版本快照为 1 |
 | 发布 | `cubee/{deviceId}/cmd/ack` | 1 |
 | 发布 | `cubee/{deviceId}/event` | 1 |
 | 发布 | `cubee/{deviceId}/req` | 1 |
 
-新网关只允许上述属于当前鉴权设备的通道。所有上报均为非 retained 消息。
+固件使用上述属于自身身份的六个 Topic。所有上报均为非 retained 消息。
+
+当前实现收到 `MQTT_EVENT_CONNECTED` 后发起订阅并启动连接后业务，没有等待两条订阅的 SUBACK；连接成功日志不能单独证明设备已能接收命令和天气响应。自动重连交给 ESP-MQTT，固件未显式设置 Keep Alive 或应用层退避参数。
 
 ## 3. 下行命令与业务回执
 
 平台下行的 `ts` 是十进制字符串，单位为 Unix 秒；固件同时接受旧版非负整数时间戳。`schemaVersion` 必须是整数 1，`reqId` 和 `type` 必须是非空字符串，长度上限分别为 128 和 64 字节。未知附加字段会被忽略。
+
+以下 JSON 用于说明格式。实际投递应生成对应请求身份和当前时间，不能将示例时间或 `reqId` 当作设备运行数据。
 
 ```json
 {
@@ -92,6 +96,8 @@ MQTT DATA 回调只负责组装消息、公共字段校验、入队及接单回�
 
 执行结束后，以同一 `reqId` 发布 `DONE` 或失败码。`ACCEPTED` 只表示接单；平台应以最终回执判断成功。`reboot` 的 `DONE` 表示已安排重启，设备随后按既有延时重启。
 
+当前普通接单路径没有将 ACCEPTED 成功入队作为执行的前置条件：尝试发送后即激活新命令。设备可能执行未成功送达接单回执的操作，平台超时不能单独证明设备没有执行。协议层的发送确认与设备实际状态应分别核对。
+
 `ts` 是设备墙钟秒数，`timestamp` 是墙钟毫秒数，`seq` 是本次启动的单调时钟毫秒数。未同步墙钟时如实上报原始值，由 Core 按接收时间处理异常墙钟；重放回执保留原始时间字段。
 
 | code | 含义 |
@@ -112,16 +118,19 @@ MQTT 协议层 PUBACK 与 `cmd/ack` 独立。PUBACK 不代表命令执行完成�
 - 相同 `reqId` 在排队或执行时重放原 `ACCEPTED`，完成后重放原最终结果，不重复执行，也不回 `DUPLICATE` 失败。
 - 接单前队列已满的 `BUSY` 不占缓存，同一请求可重试；已经 ACCEPTED 后因 OTA 或重启互斥返回的 BUSY 会缓存最终结果，稍后应使用新 reqId 发起操作。
 - 缓存跨 MQTT 重连保留，位于 RAM；设备重启或终态记录被替换后不保证去重。涉及跨重启不可重复的动作，需要另行实现持久化幂等。
+- 普通命令以 `reqId` 为去重键，不比较重复请求的载荷；调用方不能复用同一 `reqId` 表示不同操作。4 条在途命令和 12 条回执缓存也不代表 MQTT outbox 的传输容量。
 
 ## 4. 遥测与事件
 
-每次连接后以及每 40 秒上报全量遥测，业务状态变化后上报增量。顶层公共字段为 `schemaVersion`、秒级 `ts` 和 `firmwareVersion`；物模型位置改为完整 `location`，版本改为 `versionInfo`；不再上报顶层 version、city、latitude、longitude、timezone。OTA 关键版本快照使用 QoS 1，先补报持久化进度，再发送实际版本。
+每次连接后以及每 40 秒上报全量遥测，业务状态变化后上报增量。顶层公共字段为 `schemaVersion`、秒级 `ts` 和固件填充的 `firmwareVersion`；位置使用完整 `location` 对象，完整版本快照使用 `versionInfo`。普通遥测不包含顶层 `version`、`city`、`latitude`、`longitude` 或 `timezone`。
+
+普通全量和增量遥测使用 QoS 0，在 OTA 报告门禁允许且已校时的情况下也可携带 `versionInfo`。OTA worker 的独立版本快照使用 QoS 1，并在进度补报后发送。不能将所有 `versionInfo` 都视为 QoS 1 消息，也不能用普通遥测入队成功代替 OTA 最终业务确认。
 
 ```json
 {
   "schemaVersion": 1,
   "ts": 1730000000,
-  "firmwareVersion": "1.1.0",
+  "firmwareVersion": "1.1.2",
   "rssi": -55,
   "brightness": 70,
   "weatherTheme": "classic",
@@ -131,7 +140,7 @@ MQTT 协议层 PUBACK 与 `cmd/ack` 独立。PUBACK 不代表命令执行完成�
 }
 ```
 
-这是字段节选，完整 versionInfo 和 location 见物模型文档；校时和 OTA 恢复报告未完成时暂缓版本对象。全量字段见物模型文档。固件不虚构电池、音量或运动状态。
+这是字段节选，完整字段和 `versionInfo`、`location` 结构见物模型文档；校时或 OTA 报告门禁未就绪时省略版本对象。固件不报告未实现的电池、音量或运动状态。
 
 事件使用物模型 `eventId`、`eventType`、毫秒级 `timestamp` 和 `params`。每个事件生成一个由启动随机身份和递增序号组成的 `messageId`，同一 outbox 报文的重投沿用它，供服务端去重。
 
@@ -185,4 +194,4 @@ MQTT 分片按 `current_data_offset` 连续组装，续片允许不携带 Topic�
 .\tests\run_mqtt_protocol_tests.ps1 -IdfPath 'C:\Espressif\frameworks\esp-idf-v5.5.3' -Compiler 'C:\msys64\ucrt64\bin\g++.exe'
 ```
 
-在正常 ESP-IDF 终端中运行 `idf.py build` 验证固件构建。烧录后核对新 Topic 连接、五个属性写入与实际遥测、接单及最终回执、同一 `reqId` 重投和天气响应；本机协议测试不替代实际设备与重构后网关联调。
+在正常 ESP-IDF 终端中运行 `idf.py build` 验证固件构建。烧录后核对六个 Topic、五个属性写入与实际遥测、接单及最终回执、同一 `reqId` 重投和天气响应；离线协议测试不替代实机、网络故障恢复与平台联调。连续采集方法见 [串口日志与挂测](../tools/monitor/README.md#连续挂测)。

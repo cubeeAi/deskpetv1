@@ -5,7 +5,7 @@
 固件使用原生 ESP-IDF 构建，面向 4 MB Flash 的 ESP32-C3 mini，当前构建环境为 ESP-IDF **v5.5.3**。
 
 <p align="center">
-  <img src="doc/官网/images/product-original.png" width="520" alt="DeskBuddy 实物：白色外壳与 OLED 表情屏幕">
+  <img src="doc/images/deskbuddy.png" width="520" alt="DeskBuddy 实物：白色外壳与 OLED 表情屏幕">
 </p>
 
 [硬件接线](#硬件接线) · [快速开始](#快速开始) · [连接平台](#连接-cubee-平台) · [日志与挂测](#日志与挂测) · [开发与测试](#开发与测试) · [文档](#文档)
@@ -147,6 +147,8 @@ python -m unittest discover -s tools/monitor -p 'test_*.py'
 提交修改前运行受影响的测试。硬件、联网或 OTA 行为有变化时，应补充实机验证并说明测试范围；提交问题或贡献时请保留复现步骤，移除凭据和个人配置。
 
 ## 文档
+
+完整目录见 [文档导航](doc/README.md)。
 
 | 文档 | 内容 |
 | --- | --- |
