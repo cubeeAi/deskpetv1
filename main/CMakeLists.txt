@@ -27,6 +27,8 @@ idf_component_register(
         "display/text_render.cpp"
         "display/display_assets.cpp"
         "services/app_services.cpp"
+        "services/network_recovery.cpp"
+        "services/network_manager.cpp"
         "services/device_config.cpp"
         "services/mood_controller.cpp"
         "services/mqtt_protocol.cpp"
@@ -38,7 +40,7 @@ idf_component_register(
         "ui/ui_runtime.cpp"
         "ui/touch_gesture.cpp"
     INCLUDE_DIRS "." "include"
-    PRIV_INCLUDE_DIRS "${CMAKE_CURRENT_BINARY_DIR}"
+    PRIV_INCLUDE_DIRS "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_BINARY_DIR}/generated"
     EMBED_FILES "assets/cjk_3000_303f_12.bin" "assets/cjk_3400_9fff_12.bin" "assets/cjk_ff00_ffef_12.bin" "assets/wifi_setup.html"
     REQUIRES app_update bootloader_support efuse esp_partition esp_http_client mbedtls esp-tls driver esp_event esp_http_server esp_netif esp_timer esp_wifi json lwip mqtt nvs_flash
 )

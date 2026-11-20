@@ -34,6 +34,7 @@ extern "C" void app_main(void)
     deskbuddy_version_init();
     if (!deskbuddy_ota_init()) ESP_LOGE(kTag, "OTA unavailable; storage and image preserved for maintenance");
 
+    bool network_services_started = false;
     if (force_config || g_config.ssid.empty()) {
         ESP_LOGW(kTag, "starting in config mode: force=%s ssid_missing=%s",
             force_config ? "true" : "false",
@@ -46,15 +47,19 @@ extern "C" void app_main(void)
         play_boot_animation();
         draw_connecting_screen();
 
-        if (connect_station(g_config)) {
+        const StationConnectResult station = connect_station(g_config);
+        if (station == StationConnectResult::Connected) {
             // 先启动校时，避免冷启动的错误日期导致 TLS 证书有效期校验失败；超时后由 MQTT 安全重试。
             sync_time();
             start_mqtt();
+            network_services_started = true;
             g_ui.last_page_switch = millis();
             ESP_LOGI(kTag, "normal runtime initialized");
+        } else if (station == StationConnectResult::Recovering) {
+            ESP_LOGW(kTag, "normal runtime offline; saved Wi-Fi recovery remains active");
         } else {
-            ESP_LOGW(kTag, "wifi connect failed, falling back to config portal");
-            start_config_portal("wifi_connect_failed");
+            ESP_LOGW(kTag, "wifi setup failed, falling back to config portal");
+            start_config_portal("wifi_setup_failed");
         }
     }
 
@@ -71,6 +76,13 @@ extern "C" void app_main(void)
         if (g_ui.in_config_mode) {
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
+        }
+
+        if (!network_services_started && g_wifi_connected.load()) {
+            sync_time();
+            start_mqtt();
+            network_services_started = true;
+            ESP_LOGI(kTag, "network services initialized after background station recovery");
         }
 
         poll_mqtt_work();

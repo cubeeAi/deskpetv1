@@ -1,4 +1,5 @@
 #include "services/app_services.h"
+#include "services/network_manager.h"
 #include "services/mqtt_protocol.h"
 #include "services/thing_model.h"
 #include "ui/ui_runtime.h"
@@ -401,58 +402,35 @@ void init_wifi_stack()
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
 
     g_wifi_event_group = xEventGroupCreate();
+    if (!g_wifi_event_group) ESP_ERROR_CHECK(ESP_ERR_NO_MEM);
 
+    ESP_ERROR_CHECK(network_manager_init());
     auto wifi_handler = [](void *, esp_event_base_t event_base, int32_t event_id, void *event_data) {
         if (event_base == WIFI_EVENT) {
-            if (event_id == WIFI_EVENT_STA_START) {
-                // 配网使用 AP+STA 扫描，STA 仅用于发现网络，不主动连接旧 Wi-Fi。
-                if (g_ui.in_config_mode) return;
-                const esp_err_t err = esp_wifi_connect();
-                if (err != ESP_OK) {
-                    ESP_LOGW(kTag, "wifi connect on start failed: %s", esp_err_to_name(err));
-                }
-            } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
+            if (event_id == WIFI_EVENT_STA_START) network_manager_wifi_started();
+            else if (event_id == WIFI_EVENT_STA_STOP) network_manager_wifi_stopped();
+            else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
                 const auto *event = static_cast<const wifi_event_sta_disconnected_t *>(event_data);
-                if (event != nullptr) {
-                    g_mqtt.last_wifi_disconnect_reason = static_cast<int>(event->reason);
-                    g_mqtt.wifi_retry_count += 1;
-                    ESP_LOGW(
-                        kTag,
-                        "wifi disconnected: reason=%d, ssid='%.*s'",
-                        static_cast<int>(event->reason),
-                        static_cast<int>(event->ssid_len),
-                        reinterpret_cast<const char *>(event->ssid));
-                } else {
-                    ESP_LOGW(kTag, "wifi disconnected: no event data");
-                }
-                g_wifi_connected.store(false);
-                if (g_wifi_event_group != nullptr) {
-                    xEventGroupClearBits(g_wifi_event_group, kWifiConnectedBit);
-                    xEventGroupSetBits(g_wifi_event_group, kWifiDisconnectedBit);
-                }
-                if (!g_ui.in_config_mode) {
-                    const esp_err_t err = esp_wifi_connect();
-                    if (err != ESP_OK) {
-                        ESP_LOGW(kTag, "wifi reconnect failed: %s", esp_err_to_name(err));
-                    }
-                }
+                const int reason = event ? static_cast<int>(event->reason) : 0;
+                g_mqtt.last_wifi_disconnect_reason.store(reason);
+                ++g_mqtt.wifi_retry_count;
+                ESP_LOGW(kTag, "wifi disconnected: reason=%d", reason);
+                network_manager_wifi_disconnected(reason);
             }
         } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
-            const auto *event = static_cast<const ip_event_got_ip_t *>(event_data);
-            if (event != nullptr) {
-                ESP_LOGI(kTag, "got ip: " IPSTR, IP2STR(&event->ip_info.ip));
+            if (network_manager_got_ip()) {
+                const auto *event = static_cast<const ip_event_got_ip_t *>(event_data);
+                if (event) ESP_LOGI(kTag, "got ip: " IPSTR, IP2STR(&event->ip_info.ip));
+                g_mqtt.wifi_retry_count.store(0);
             }
-            g_mqtt.wifi_retry_count = 0;
-            g_wifi_connected.store(true);
-            if (g_wifi_event_group != nullptr) {
-                xEventGroupSetBits(g_wifi_event_group, kWifiConnectedBit);
-                xEventGroupClearBits(g_wifi_event_group, kWifiDisconnectedBit);
-            }
+        } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_LOST_IP) {
+            ESP_LOGW(kTag, "station lost IP");
+            network_manager_lost_ip();
         }
     };
 
     ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_handler, nullptr, &g_wifi_any_id));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_handler, nullptr, &g_ip_got_ip));
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, ESP_EVENT_ANY_ID, wifi_handler, nullptr, &g_ip_got_ip));
     ESP_LOGI(kTag, "wifi stack initialized");
 }
 
@@ -494,7 +472,7 @@ void build_mqtt_topics()
 // 将报文交给 ESP-MQTT outbox；不等待网络发送或 PUBACK，回调与业务 worker 均可调用。
 bool mqtt_enqueue_payload(const std::string &topic, const std::string &json, int qos)
 {
-    if (!g_mqtt_connected.load() || g_mqtt.client == nullptr || json.empty() || topic.empty()) {
+    if (!network_manager_mqtt_transport_connected() || g_mqtt.client == nullptr || json.empty() || topic.empty()) {
         return false;
     }
     ESP_LOGI(kTag, "mqtt enqueue topic=%s qos=%d bytes=%u", topic.c_str(), qos, static_cast<unsigned>(json.size()));
@@ -983,8 +961,17 @@ void stop_mqtt()
     ESP_LOGI(kTag, "stopping mqtt client");
     g_mqtt_connected.store(false);
     clear_pending_weather_request();
-    esp_mqtt_client_stop(g_mqtt.client);
-    esp_mqtt_client_destroy(g_mqtt.client);
+    network_manager_detach_mqtt(); // Network worker is already paused by the caller.
+    const esp_err_t stop_result = esp_mqtt_client_stop(g_mqtt.client);
+    if (stop_result != ESP_OK) {
+        ESP_LOGE(kTag, "mqtt stop failed; preserving client: %s", esp_err_to_name(stop_result));
+        return;
+    }
+    const esp_err_t destroy_result = esp_mqtt_client_destroy(g_mqtt.client);
+    if (destroy_result != ESP_OK) {
+        ESP_LOGE(kTag, "mqtt destroy failed: %s", esp_err_to_name(destroy_result));
+        return;
+    }
     g_mqtt.client = nullptr;
 }
 
@@ -1171,6 +1158,10 @@ void poll_mqtt_work()
         }
     }
 
+    // Keep accepted commands queued across a failed handshake; never execute them
+    // while the command/response subscription pair is still incomplete.
+    if (!g_mqtt_connected.load()) return;
+
     std::string response;
     {
         const std::lock_guard<std::mutex> lock(g_response_mutex);
@@ -1209,23 +1200,48 @@ void mqtt_event_handler(void *, esp_event_base_t, int32_t event_id, void *event_
     }
     switch (static_cast<esp_mqtt_event_id_t>(event_id)) {
     case MQTT_EVENT_CONNECTED:
-        g_mqtt_connected.store(true);
+        if (!network_manager_mqtt_connected()) {
+            g_mqtt_connected.store(false);
+            ESP_LOGW(kTag, "mqtt connection ignored: stale or no station IP");
+            break;
+        }
         ESP_LOGI(kTag, "mqtt connected");
-        esp_mqtt_client_subscribe(g_mqtt.client, g_mqtt.topic_cmd.c_str(), 1);
-        esp_mqtt_client_subscribe(g_mqtt.client, g_mqtt.topic_resp.c_str(), 1);
-        ++g_mqtt_connection_revision;
+        {
+            const int cmd_id = esp_mqtt_client_subscribe(g_mqtt.client, g_mqtt.topic_cmd.c_str(), 1);
+            const int resp_id = esp_mqtt_client_subscribe(g_mqtt.client, g_mqtt.topic_resp.c_str(), 1);
+            network_manager_mqtt_subscriptions_requested(cmd_id, resp_id);
+            ESP_LOGI(kTag, "mqtt subscriptions requested: cmd_id=%d resp_id=%d", cmd_id, resp_id);
+            if (cmd_id <= 0 || resp_id <= 0) ESP_LOGW(kTag, "mqtt subscription request failed");
+        }
         break;
     case MQTT_EVENT_DISCONNECTED:
+        network_manager_mqtt_disconnected();
         g_mqtt_connected.store(false);
         g_mqtt_receiver.reset();
         ++g_mqtt_connection_revision;
         ESP_LOGW(kTag, "mqtt disconnected");
         break;
+    case MQTT_EVENT_SUBSCRIBED: {
+        // Each request contains one QoS1 topic: accept one granted QoS0/1 byte only.
+        const int grant = event->data && event->data_len == 1
+            ? static_cast<unsigned char>(event->data[0]) : -1;
+        ESP_LOGI(kTag, "mqtt SUBACK received: msg_id=%d granted_qos=%d", event->msg_id, grant);
+        if (network_manager_mqtt_subscribed(event->msg_id, grant)) {
+            ++g_mqtt_connection_revision;
+            ESP_LOGI(kTag, "mqtt session ready: command and response subscriptions granted");
+        }
+        break;
+    }
     case MQTT_EVENT_PUBLISHED:
+        network_manager_mqtt_received();
         deskbuddy_ota_on_published(event->msg_id);
         ESP_LOGI(kTag, "mqtt transport PUBACK: msg_id=%d", event->msg_id);
         break;
     case MQTT_EVENT_DATA: {
+        network_manager_mqtt_received();
+        // Do not discard QoS1/retained commands delivered before the second SUBACK.
+        // Admission is bounded; execution waits for complete session readiness.
+        if (!network_manager_mqtt_transport_connected()) { g_mqtt_receiver.reset(); break; }
         if (event->topic_len < 0 || event->data_len < 0 || event->current_data_offset < 0 || event->total_data_len < 0) {
             g_mqtt_receiver.reset();
             ESP_LOGW(kTag, "mqtt data rejected: invalid fragment lengths");
@@ -1247,7 +1263,7 @@ void mqtt_event_handler(void *, esp_event_base_t, int32_t event_id, void *event_
         break;
     }
     case MQTT_EVENT_ERROR:
-        ESP_LOGW(kTag, "mqtt error event received: error_handle=%p", event->error_handle);
+        network_manager_mqtt_error(event->error_handle);
         break;
     default:
         break;
@@ -1276,7 +1292,8 @@ void start_mqtt()
     mqtt_cfg.credentials.client_id = g_factory_mqtt.device_id.c_str();
     mqtt_cfg.credentials.username = g_factory_mqtt.device_id.c_str();
     mqtt_cfg.credentials.authentication.password = g_factory_mqtt.secret.c_str();
-    mqtt_cfg.network.disable_auto_reconnect = false;
+    mqtt_cfg.network.disable_auto_reconnect = true;
+    mqtt_cfg.session.keepalive = 120; // Preserve the baseline; do not hide missing PINGRESP by extending it.
 
     g_mqtt.client = esp_mqtt_client_init(&mqtt_cfg);
     if (g_mqtt.client == nullptr) {
@@ -1284,7 +1301,8 @@ void start_mqtt()
         return;
     }
 
-    esp_mqtt_client_register_event(g_mqtt.client, MQTT_EVENT_ANY, mqtt_event_handler, nullptr);
+    ESP_ERROR_CHECK(esp_mqtt_client_register_event(g_mqtt.client, MQTT_EVENT_ANY, mqtt_event_handler, nullptr));
+    network_manager_attach_mqtt(g_mqtt.client);
     ESP_ERROR_CHECK(esp_mqtt_client_start(g_mqtt.client));
     ESP_LOGI(
         kTag,
@@ -1296,6 +1314,10 @@ void start_mqtt()
 
 void log_visible_wifi_networks()
 {
+    if (!network_manager_pause()) {
+        ESP_LOGE(kTag, "diagnostic scan cancelled: network worker did not pause");
+        return;
+    }
     ESP_LOGI(kTag, "starting wifi scan for diagnostics");
 
     const esp_err_t disconnect_err = esp_wifi_disconnect();
@@ -1353,13 +1375,17 @@ void log_visible_wifi_networks()
     }
 }
 
-bool connect_station(const DeviceConfig &config)
+StationConnectResult connect_station(const DeviceConfig &config)
 {
     ESP_LOGI(
         kTag,
         "connecting to sta ssid='%s' (bytes=%u)",
         config.ssid.c_str(),
         static_cast<unsigned>(config.ssid.size()));
+    if (!network_manager_pause()) {
+        ESP_LOGE(kTag, "station setup cancelled: network worker did not pause");
+        return StationConnectResult::Failed;
+    }
     g_ui.in_config_mode = false;
     g_wifi_connected.store(false);
     if (g_wifi_event_group != nullptr) {
@@ -1372,9 +1398,9 @@ bool connect_station(const DeviceConfig &config)
     wifi_config_t wifi_config = {};
     if (!copy_wifi_ssid_bytes(wifi_config.sta.ssid, sizeof(wifi_config.sta.ssid), config.ssid)) {
         ESP_LOGE(kTag, "cannot connect: ssid byte length exceeds ESP32 limit");
-        return false;
+        return StationConnectResult::Failed;
     }
-    if (config.pass.size() > sizeof(wifi_config.sta.password)) return false;
+    if (config.pass.size() > sizeof(wifi_config.sta.password)) return StationConnectResult::Failed;
     // 64 位十六进制 PSK 可占满字段，不能用预留结尾零的字符串拷贝截断。
     std::memcpy(wifi_config.sta.password, config.pass.data(), config.pass.size());
     wifi_config.sta.pmf_cfg.capable = true;
@@ -1382,23 +1408,26 @@ bool connect_station(const DeviceConfig &config)
 
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
+    network_manager_resume();
 
     EventBits_t bits = xEventGroupWaitBits(
         g_wifi_event_group,
-        kWifiConnectedBit | kWifiDisconnectedBit,
+        kWifiConnectedBit,
         pdFALSE,
         pdFALSE,
         pdMS_TO_TICKS(kWifiConnectTimeoutMs));
 
     if ((bits & kWifiConnectedBit) != 0) {
         ESP_LOGI(kTag, "connected to wifi ssid=%s", config.ssid.c_str());
-        return true;
+        return StationConnectResult::Connected;
     }
 
     log_visible_wifi_networks();
     publish_wifi_connect_failed_event(config.ssid, g_mqtt.last_wifi_disconnect_reason, g_mqtt.wifi_retry_count);
-    ESP_LOGW(kTag, "wifi connect timed out for ssid='%s'", config.ssid.c_str());
-    return false;
+    ESP_LOGW(kTag, "wifi initial wait timed out; continuing background station recovery");
+    // 扫描会暂停恢复任务；有保存配置时必须交还控制，不能自动进入配网模式。
+    network_manager_resume();
+    return StationConnectResult::Recovering;
 }
 
 // 按 128×64 单色面板显示两步配网引导；保持完整名称与口令，避免底部中文溢出屏幕。
@@ -1582,6 +1611,10 @@ void start_http_server()
 // 启动手机连接的热点和用于扫描的 STA，显示小屏引导，不自动连接旧网络。
 void start_config_portal(const char *reason)
 {
+    if (!network_manager_pause()) {
+        ESP_LOGE(kTag, "config portal cancelled: network worker did not pause");
+        return;
+    }
     ESP_LOGW(kTag, "entering config portal mode");
     publish_config_portal_entered_event(reason);
     g_ui.in_config_mode = true;

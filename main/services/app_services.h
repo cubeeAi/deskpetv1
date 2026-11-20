@@ -16,7 +16,9 @@ esp_err_t save_config(const DeviceConfig &config);
 void apply_timezone();
 bool sync_time();
 bool local_time_ready(struct tm *out_time);
-bool connect_station(const DeviceConfig &config);
+// 超过首次等待期限仍保留 STA 后台恢复；只有配置或初始化失败才返回 Failed。
+enum class StationConnectResult { Connected, Recovering, Failed };
+StationConnectResult connect_station(const DeviceConfig &config);
 void start_mqtt();
 // 在主循环业务 worker 中串行处理命令、响应及连接变化，避免 MQTT 回调修改显示状态。
 void poll_mqtt_work();

@@ -206,8 +206,8 @@ struct MqttRuntime {
     bool weather_req_pending = false;
     std::string weather_req_id;
     unsigned long weather_req_sent_at = 0;
-    int wifi_retry_count = 0;
-    int last_wifi_disconnect_reason = 0;
+    std::atomic_int wifi_retry_count{0};
+    std::atomic_int last_wifi_disconnect_reason{0};
 };
 
 extern DeviceConfig g_config;
