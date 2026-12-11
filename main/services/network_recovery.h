@@ -10,6 +10,10 @@ namespace deskbuddy_network {
 struct Signals {
     bool enabled = false;
     bool wifi_started = false;
+    bool wifi_associated = false; // 已关联但未获 IP 时给 DHCP 独立的进展窗口。
+    uint32_t wifi_associations = 0;
+    uint32_t wifi_restart_attempts = 0;
+    uint32_t wifi_rebuild_attempts = 0;
     bool ip_ready = false;
     bool mqtt_enabled = false;
     bool mqtt_connected = false; // Accepted MQTT transport; business needs subscriptions too.
@@ -29,11 +33,16 @@ struct ConnectionState {
     Signals signals;
     bool transport_connected = false;
     bool disconnect_requested = false;
+    bool wifi_recovering = false; // 恢复失败时保持事件隔离，直到下一次完整启动。
     uint32_t wifi_generation = 0;
     uint32_t mqtt_generation = 0;
     std::array<int, 2> subscription_ids{{-1, -1}};
     uint8_t subscription_ack_mask = 0;
 
+    // SDK 的 Wi-Fi 事件没有代次字段，恢复时靠事件栅栏与此门控共同隔离。
+    bool begin_wifi_recovery(bool rebuild);
+    void finish_wifi_recovery(bool started);
+    bool associated();
     void lost_ip();
     bool got_ip();
     void attach_mqtt();
@@ -45,8 +54,8 @@ struct ConnectionState {
     bool subscription_acknowledged(int message_id, int granted_qos);
 };
 
-enum class Action { None, ConnectWifi, ReconnectMqtt, DisconnectMqtt, RestartWifi };
-enum class Cause { None, WifiRetry, MqttRetry, NoIp, MqttSessionNotReady };
+enum class Action { None, ConnectWifi, ReconnectMqtt, DisconnectMqtt, RestartWifi, RebuildWifi };
+enum class Cause { None, WifiRetry, MqttRetry, NoIp, MqttSessionNotReady, PersistentNoIp };
 
 struct Decision {
     Action action = Action::None;
@@ -91,6 +100,11 @@ private:
     std::array<uint64_t, 3> restarts_{};
     size_t restart_count_ = 0;
     size_t restart_cursor_ = 0;
+    uint32_t restart_baseline_ = 0;
+    uint32_t association_events_ = 0;
+    uint64_t association_since_ = 0;
+    bool rebuilt_ = false;
+    uint64_t last_rebuild_ = 0; // 暂停、短暂上线均不清空十分钟预算。
 };
 
 } // namespace deskbuddy_network

@@ -40,6 +40,7 @@ const lock='<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width
 let secured=null;
 // 用文本节点呈现扫描到的名称，避免附近热点名称被当作 HTML 执行。
 function selectNetwork(network,button){
+  if($('save').disabled)return;
   $('ssid').value=network.ssid;secured=network.secured;$('pass').value='';$('pass').required=secured;
   $('hint').textContent=secured?'这是安全网络，请输入 Wi-Fi 密码。':'这是开放网络，无需填写密码。';
   document.querySelectorAll('.network').forEach(row=>row.setAttribute('aria-pressed',String(row===button)));
@@ -47,6 +48,7 @@ function selectNetwork(network,button){
 }
 // 扫描失败时保留手动输入入口，超时可重试，刷新过程中防止重复扫描。
 async function scan(){
+  if($('save').disabled)return;
   $('refresh').disabled=true;$('status').textContent='正在查找附近的 Wi-Fi…';
   const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),8000);
   try{
@@ -64,25 +66,41 @@ async function scan(){
     }
     $('status').textContent=networks.length?'发现 '+networks.length+' 个网络，点选后输入密码。':'未发现网络，可刷新或在下方手动输入。';
   }catch(error){$('status').textContent='暂时无法扫描，请重试或在下方手动输入 Wi-Fi 名称。';}
-  finally{clearTimeout(timeout);$('refresh').disabled=false;}
+  finally{clearTimeout(timeout);$('refresh').disabled=$('save').disabled;}
 }
 $('refresh').addEventListener('click',scan);
 $('ssid').addEventListener('input',()=>{secured=null;$('pass').required=false;$('hint').textContent='支持 2.4 GHz Wi-Fi；开放网络的密码留空。';document.querySelectorAll('.network').forEach(row=>row.setAttribute('aria-pressed','false'));});
 $('show').addEventListener('click',()=>{const show=$('pass').type==='password';$('pass').type=show?'text':'password';$('show').textContent=show?'隐藏':'显示';$('show').setAttribute('aria-label',show?'隐藏 Wi-Fi 密码':'显示 Wi-Fi 密码');$('show').setAttribute('aria-pressed',String(show));});
-// 只发送 Wi-Fi 名称和密码，不携带天气、时区或设备身份；错误时允许修改后重试。
+// 等待设备试连并获取 IP 后再显示保存成功；失败时保留输入以便直接重试。
 $('form').addEventListener('submit',async event=>{
-  event.preventDefault();const ssid=$('ssid').value,password=$('pass').value,bytes=new TextEncoder();
+  event.preventDefault();
+  if($('save').disabled)return;
+  const ssid=$('ssid').value,password=$('pass').value,bytes=new TextEncoder();
   if(!ssid||bytes.encode(ssid).length>32){$('message').textContent='Wi-Fi 名称需为 1～32 字节。';$('ssid').focus();return;}
   const length=bytes.encode(password).length;
   if((secured&&!password)||(password&&!((length>=8&&length<=63)||/^[0-9a-fA-F]{64}$/.test(password)))){$('message').textContent='请输入正确的 Wi-Fi 密码（8～63 字节，或 64 位十六进制密钥）。';$('pass').focus();return;}
-  $('save').disabled=true;$('save').textContent='正在保存…';$('message').textContent='';
-  const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),10000);
+  const controls=['save','refresh','ssid','pass','show'].map($);
+  controls.forEach(control=>{control.disabled=true;});
+  $('save').textContent='正在试连…';$('message').textContent='设备正在连接 Wi-Fi，请稍候。';
+  const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),25000);
+  let saved=false;
   try{
     const response=await fetch('/save',{method:'POST',body:new URLSearchParams({ssid,pass:password}),signal:controller.signal});
-    if(!response.ok)throw new Error(await response.text());
-    $('pass').value='';$('save').textContent='已保存';$('message').textContent='设备正在重启并连接 Wi-Fi，你可以关闭此页面。';
-  }catch(error){$('message').textContent=error.name==='AbortError'?'请求超时，请检查设备是否已重启后再试。':(error.message||'保存失败，请检查连接后重试。');$('save').disabled=false;$('save').textContent='连接并保存';}
-  finally{clearTimeout(timeout);}
+    if(response.ok){
+      saved=true;$('pass').value='';$('save').textContent='已保存';
+      $('message').textContent='Wi-Fi 已连接并保存，设备即将重启。';
+    }else{
+      $('message').textContent=await response.text();
+    }
+  }catch(error){
+    $('message').textContent='未收到试连结果，请查看设备屏幕。若仍显示配网，请重新连接 DeskBuddy-Setup 后重试。';
+  }finally{
+    clearTimeout(timeout);
+    if(!saved){
+      controls.forEach(control=>{control.disabled=false;});
+      $('save').textContent='连接并保存';
+    }
+  }
 });
 scan();
 </script>

@@ -49,6 +49,38 @@ bool ConnectionState::subscription_acknowledged(int message_id, int granted_qos)
     return false; // Delayed SUBACK for a previous session must not grant readiness.
 }
 
+// 只撤销本次恢复拥有的状态；不能覆盖动作前已经到达的有效 IP 或暂停请求。
+bool ConnectionState::begin_wifi_recovery(bool rebuild)
+{
+    if (!signals.enabled || signals.ip_ready) return false;
+    wifi_recovering = true;
+    ++wifi_generation;
+    if (rebuild) ++signals.wifi_rebuild_attempts;
+    else ++signals.wifi_restart_attempts;
+    signals.wifi_started = false;
+    signals.wifi_associated = false;
+    signals.mqtt_connected = false;
+    reset_mqtt_readiness();
+    disconnect_requested = transport_connected;
+    return true;
+}
+
+// 仅在 START 后的事件栅栏完成后恢复接收事件；失败保留门控供下轮修复。
+void ConnectionState::finish_wifi_recovery(bool started)
+{
+    wifi_recovering = !started;
+    signals.wifi_started = started;
+}
+
+// 只有当前、已启动的站点可以推进到 DHCP；重复事件不延长进展窗口。
+bool ConnectionState::associated()
+{
+    if (!signals.enabled || !signals.wifi_started || wifi_recovering || signals.wifi_associated) return false;
+    signals.wifi_associated = true;
+    ++signals.wifi_associations;
+    return true;
+}
+
 void ConnectionState::lost_ip()
 {
     reset_mqtt_readiness();
@@ -58,9 +90,10 @@ void ConnectionState::lost_ip()
     disconnect_requested = transport_connected;
 }
 
+// 只有本轮关联完成且恢复门控已经解除，GOT_IP 才能启用上层网络服务。
 bool ConnectionState::got_ip()
 {
-    if (!signals.enabled || !signals.wifi_started) return false;
+    if (!signals.enabled || !signals.wifi_started || !signals.wifi_associated || wifi_recovering) return false;
     signals.ip_ready = true;
     return true;
 }
@@ -158,6 +191,7 @@ uint64_t Recovery::mqtt_offline_ms(uint64_t now) const
     return mqtt_tracking_ && !mqtt_was_connected_ ? elapsed(now, mqtt_since_) : 0;
 }
 
+// 使用单调时间选择至多一个动作；策略不执行 I/O，次数预算跨暂停保留。
 Decision Recovery::poll(const Signals &s, uint64_t now, uint32_t random)
 {
     if (!s.enabled) {
@@ -178,12 +212,18 @@ Decision Recovery::poll(const Signals &s, uint64_t now, uint32_t random)
         session_active_ = false;
         wifi_events_ = s.wifi_failures;
         mqtt_events_ = s.mqtt_failures;
+        restart_baseline_ = s.wifi_restart_attempts;
+        association_events_ = s.wifi_associations;
+        association_since_ = now;
         wifi_retries_ = mqtt_retries_ = 0;
     }
     if (s.ip_ready != had_ip_) {
         had_ip_ = s.ip_ready;
         wifi_inflight_ = false;
-        if (!had_ip_) wifi_since_ = now;
+        if (!had_ip_) {
+            wifi_since_ = now;
+            restart_baseline_ = s.wifi_restart_attempts;
+        }
         next_wifi_ = now;
         next_mqtt_ = now;
         if (had_ip_ && mqtt_tracking_) mqtt_since_ = now;
@@ -218,10 +258,27 @@ Decision Recovery::poll(const Signals &s, uint64_t now, uint32_t random)
         wifi_retries_ = mqtt_retries_ = 0;
     }
 
+    if (s.wifi_associations != association_events_) {
+        association_events_ = s.wifi_associations;
+        association_since_ = now;
+    }
+    // 刚关联成功属于真实进展，给 DHCP 60 秒，不能用旧的无 IP 期限打断它。
+    const bool dhcp_grace = s.wifi_associated && elapsed(now, association_since_) < 60000;
     const bool no_ip = !s.ip_ready && elapsed(now, wifi_since_) >= 60000;
+    // 深度重建优先于同轮普通重启；失败动作也消耗预算，防止反复卸载驱动。
+    if (no_ip && !dhcp_grace && !s.ota_busy &&
+        elapsed(now, wifi_since_) >= 180000 && s.wifi_restart_attempts != restart_baseline_ &&
+        (!rebuilt_ || elapsed(now, last_rebuild_) >= 600000) && can_restart(now)) {
+        rebuilt_ = true;
+        last_rebuild_ = now;
+        record_restart(now);
+        wifi_inflight_ = mqtt_inflight_ = false;
+        next_wifi_ = now + 2000;
+        return {Action::RebuildWifi, Cause::PersistentNoIp};
+    }
     // MQTT/TLS/server errors alone do not prove a Wi-Fi failure.
     // Preserve an IP-ready station while recovering its MQTT session.
-    if (no_ip && !s.ota_busy && can_restart(now)) {
+    if (no_ip && !dhcp_grace && !s.ota_busy && can_restart(now)) {
         record_restart(now); // Count API failures too: a failing stop/start must not spin.
         wifi_inflight_ = mqtt_inflight_ = false;
         next_wifi_ = now + 2000;
@@ -232,7 +289,7 @@ Decision Recovery::poll(const Signals &s, uint64_t now, uint32_t random)
         if (wifi_inflight_ && elapsed(now, wifi_attempt_) >= 20000) {
             failed(Action::ConnectWifi, now, random);
         }
-        if (s.wifi_started && !wifi_inflight_ && now >= next_wifi_) {
+        if (s.wifi_started && !s.wifi_associated && !wifi_inflight_ && now >= next_wifi_) {
             wifi_inflight_ = true;
             wifi_attempt_ = now;
             return {Action::ConnectWifi, Cause::WifiRetry};

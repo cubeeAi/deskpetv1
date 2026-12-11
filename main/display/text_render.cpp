@@ -4,24 +4,25 @@
 #include <array>
 #include <cctype>
 #include <cstdint>
+#include <cstring>
 #include <string>
 
 #include "display/oled_display.h"
 
 constexpr int kCjkGlyphWidth = 12;
 constexpr int kCjkGlyphHeight = 12;
-constexpr int kCjkGlyphBytesPerRow = 2;
-constexpr int kCjkGlyphBytes = kCjkGlyphBytesPerRow * kCjkGlyphHeight;
+// 12×12 位连续存储为 18 字节，行间不补齐；生成器和资源名称均显式标记 packed。
+constexpr int kCjkGlyphBytes = kCjkGlyphWidth * kCjkGlyphHeight / 8;
 constexpr int kCjkAdvance = 13;
 
-extern const uint8_t _binary_cjk_3000_303f_12_bin_start[] asm("_binary_cjk_3000_303f_12_bin_start");
-extern const uint8_t _binary_cjk_3400_9fff_12_bin_start[] asm("_binary_cjk_3400_9fff_12_bin_start");
-extern const uint8_t _binary_cjk_ff00_ffef_12_bin_start[] asm("_binary_cjk_ff00_ffef_12_bin_start");
+extern const uint8_t _binary_cjk_3000_303f_12_packed_bin_start[] asm("_binary_cjk_3000_303f_12_packed_bin_start");
+extern const uint8_t _binary_cjk_3400_9fff_12_packed_bin_start[] asm("_binary_cjk_3400_9fff_12_packed_bin_start");
+extern const uint8_t _binary_cjk_ff00_ffef_12_packed_bin_start[] asm("_binary_cjk_ff00_ffef_12_packed_bin_start");
 
 // 兼容旧的资源符号命名，避免构建缓存或残留引用导致编译失败。
-#define _binary_assets_cjk_3000_303f_12_bin_start _binary_cjk_3000_303f_12_bin_start
-#define _binary_assets_cjk_3400_9fff_12_bin_start _binary_cjk_3400_9fff_12_bin_start
-#define _binary_assets_cjk_ff00_ffef_12_bin_start _binary_cjk_ff00_ffef_12_bin_start
+#define _binary_assets_cjk_3000_303f_12_packed_bin_start _binary_cjk_3000_303f_12_packed_bin_start
+#define _binary_assets_cjk_3400_9fff_12_packed_bin_start _binary_cjk_3400_9fff_12_packed_bin_start
+#define _binary_assets_cjk_ff00_ffef_12_packed_bin_start _binary_cjk_ff00_ffef_12_packed_bin_start
 
 
 struct Glyph5x7 {
@@ -167,20 +168,22 @@ std::string to_display_text(const std::string &value)
     return result;
 }
 
+// 根据 Unicode 范围定位固定 18 字节字形；不支持的字符沿用原有缺字符号。
 const uint8_t *find_cjk_glyph(uint32_t codepoint)
 {
     if (codepoint >= 0x3000 && codepoint <= 0x303F) {
-        return _binary_cjk_3000_303f_12_bin_start + (codepoint - 0x3000U) * kCjkGlyphBytes;
+        return _binary_cjk_3000_303f_12_packed_bin_start + (codepoint - 0x3000U) * kCjkGlyphBytes;
     }
     if (codepoint >= 0x3400 && codepoint <= 0x9FFF) {
-        return _binary_cjk_3400_9fff_12_bin_start + (codepoint - 0x3400U) * kCjkGlyphBytes;
+        return _binary_cjk_3400_9fff_12_packed_bin_start + (codepoint - 0x3400U) * kCjkGlyphBytes;
     }
     if (codepoint >= 0xFF00 && codepoint <= 0xFFEF) {
-        return _binary_cjk_ff00_ffef_12_bin_start + (codepoint - 0xFF00U) * kCjkGlyphBytes;
+        return _binary_cjk_ff00_ffef_12_packed_bin_start + (codepoint - 0xFF00U) * kCjkGlyphBytes;
     }
     return nullptr;
 }
 
+// 直接读取连续位绘制，保留坐标、缩放、颜色与裁剪语义，不分配解压缓存。
 void draw_cjk_glyph(int16_t x, int16_t y, uint32_t codepoint, uint8_t color, int scale = 1)
 {
     const uint8_t *glyph = find_cjk_glyph(codepoint);
@@ -192,9 +195,10 @@ void draw_cjk_glyph(int16_t x, int16_t y, uint32_t codepoint, uint8_t color, int
 
     for (int row = 0; row < kCjkGlyphHeight; ++row) {
         for (int col = 0; col < kCjkGlyphWidth; ++col) {
-            const int byte_index = row * kCjkGlyphBytesPerRow + (col / 8);
-            const uint8_t byte = glyph[byte_index];
-            if ((byte & (0x80U >> (col & 7))) == 0) {
+            // 奇数行从前一字节低四位开始，必须按连续位而非逐行字节寻址。
+            const int bit_index = row * kCjkGlyphWidth + col;
+            const uint8_t byte = glyph[bit_index / 8];
+            if ((byte & (0x80U >> (bit_index & 7))) == 0) {
                 continue;
             }
             g_display.fill_rect(

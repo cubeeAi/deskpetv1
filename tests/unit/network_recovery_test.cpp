@@ -13,6 +13,13 @@ Signals station()
     return s;
 }
 
+// 按真实事件顺序推进关联和 DHCP；暂停、停止和恢复门控仍可拒绝事件。
+bool acquire_ip(ConnectionState &state)
+{
+    state.associated();
+    return state.got_ip();
+}
+
 int main()
 {
     // A lost callback must not cause overlapping connect operations; API errors retry.
@@ -139,12 +146,12 @@ int main()
     {
         ConnectionState state;
         state.signals = station();
-        assert(state.got_ip());
+        assert(acquire_ip(state));
         state.attach_mqtt();
         assert(state.mqtt_connected());
         state.lost_ip();
         assert(!state.signals.mqtt_connected && state.disconnect_requested);
-        assert(state.got_ip());
+        assert(acquire_ip(state));
         state.signals.transport_failed = true;
         assert(!state.mqtt_connected());
         assert(state.signals.transport_failed);
@@ -157,10 +164,10 @@ int main()
     {
         ConnectionState state;
         state.signals.enabled = true;
-        assert(!state.got_ip());
+        assert(!acquire_ip(state));
         state.signals.wifi_started = true;
         state.signals.enabled = false;
-        assert(!state.got_ip());
+        assert(!acquire_ip(state));
         state.attach_mqtt();
         assert(!state.mqtt_connected());
     }
@@ -168,7 +175,7 @@ int main()
     {
         ConnectionState state;
         state.signals = station();
-        state.got_ip();
+        acquire_ip(state);
         state.attach_mqtt();
         state.lost_ip();
         const auto generation = state.wifi_generation;
@@ -207,7 +214,7 @@ int main()
 
     // Transport connection alone never grants readiness; both current QoS1 SUBACKs are required.
     {
-        ConnectionState state; state.signals = station(); state.got_ip(); state.attach_mqtt();
+        ConnectionState state; state.signals = station(); acquire_ip(state); state.attach_mqtt();
         assert(state.mqtt_connected() && !state.signals.mqtt_ready);
         state.subscriptions_requested(21, 22);
         assert(!state.subscription_acknowledged(999, 0));
@@ -222,7 +229,7 @@ int main()
     // Rejected, malformed or over-granted subscriptions never enable business.
     {
         for (int grant : {-1, 2, 0x80}) {
-            ConnectionState state; state.signals = station(); state.got_ip(); state.attach_mqtt();
+            ConnectionState state; state.signals = station(); acquire_ip(state); state.attach_mqtt();
             state.mqtt_connected(); state.subscriptions_requested(31, 32);
             assert(!state.subscription_acknowledged(31, grant));
             assert(state.signals.mqtt_subscriptions_failed && !state.signals.mqtt_ready);
@@ -232,7 +239,7 @@ int main()
     // Enqueue failure, zero packet id and colliding ids fail the entire session.
     {
         for (auto ids : {std::array<int, 2>{{-1, 12}}, {{0, 12}}, {{12, 12}}}) {
-            ConnectionState state; state.signals = station(); state.got_ip(); state.attach_mqtt();
+            ConnectionState state; state.signals = station(); acquire_ip(state); state.attach_mqtt();
             state.mqtt_connected(); state.subscriptions_requested(ids[0], ids[1]);
             assert(state.signals.mqtt_subscriptions_failed && !state.signals.mqtt_ready);
         }
@@ -273,7 +280,7 @@ int main()
     }
     // Paused mode and a retired session cannot be made ready by delayed SUBACKs.
     {
-        ConnectionState state; state.signals = station(); state.got_ip(); state.attach_mqtt();
+        ConnectionState state; state.signals = station(); acquire_ip(state); state.attach_mqtt();
         state.mqtt_connected(); state.subscriptions_requested(41, 42);
         state.signals.enabled = false;
         assert(!state.subscription_acknowledged(41, 1));
@@ -298,5 +305,89 @@ int main()
         assert(r.poll(s, 121011, 0).action == Action::None);
         assert(r.poll(s, 135011, 0).action == Action::ReconnectMqtt);
     }
-    std::cout << "22 network recovery test groups passed\n";
+    // 至少一次普通恢复且连续无 IP 达三分钟才升级，同轮优先级和预算均有边界。
+    {
+        Recovery r; auto s = station();
+        r.poll(s, 0, 0);
+        assert(r.poll(s, 60000, 0).action == Action::RestartWifi);
+        ++s.wifi_restart_attempts;
+        assert(r.poll(s, 179999, 0).action != Action::RebuildWifi);
+        assert(r.poll(s, 180000, 0).action == Action::RebuildWifi);
+        assert(r.poll(s, 180001, 0).action != Action::RebuildWifi);
+        for (uint64_t now = 180250; now < 780000; now += 250)
+            assert(r.poll(s, now, 0).action != Action::RebuildWifi);
+        assert(r.poll(s, 780000, 0).action == Action::RebuildWifi);
+    }
+    // 没有真正执行过普通恢复时，不能仅凭一个陈旧的离线时钟直接卸载驱动。
+    {
+        Recovery r; auto s = station();
+        r.poll(s, 0, 0);
+        assert(r.poll(s, 60000, 0).action == Action::RestartWifi);
+        assert(r.poll(s, 180000, 0).action == Action::RestartWifi);
+    }
+    // 新关联是真实进展，给 DHCP 六十秒；等待期间既不重连也不重建驱动。
+    {
+        Recovery r; auto s = station();
+        r.poll(s, 0, 0); r.poll(s, 60000, 0); ++s.wifi_restart_attempts;
+        s.wifi_associated = true; ++s.wifi_associations;
+        assert(r.poll(s, 179000, 0).action == Action::None);
+        assert(r.poll(s, 238999, 0).action == Action::None);
+        assert(r.poll(s, 239000, 0).action == Action::RebuildWifi);
+    }
+    // 获得 IP、OTA 和暂停分别阻止升级；MQTT 故障不能触发新的深度恢复。
+    {
+        for (unsigned protection = 0; protection < 3; ++protection) {
+            Recovery r; auto s = station(); r.poll(s, 0, 0); r.poll(s, 60000, 0);
+            ++s.wifi_restart_attempts;
+            if (protection == 0) s.ip_ready = true;
+            if (protection == 1) s.ota_busy = true;
+            if (protection == 2) s.enabled = false;
+            assert(r.poll(s, 180000, 0).action != Action::RebuildWifi);
+        }
+        Recovery r; auto s = station(); s.ip_ready = true; s.wifi_restart_attempts = 4;
+        r.poll(s, 0, 0);
+        for (uint64_t now = 180000; now < 86400000; now += 30000) {
+            ++s.mqtt_failures;
+            const auto a = r.poll(s, now, 0).action;
+            assert(a != Action::RebuildWifi && a != Action::RestartWifi);
+        }
+    }
+    // 失败的重建仍消耗预算；短暂上线和暂停也不能重置十分钟冷却。
+    {
+        Recovery r; auto s = station(); r.poll(s, 0, 0); r.poll(s, 60000, 0);
+        ++s.wifi_restart_attempts;
+        assert(r.poll(s, 180000, 0).action == Action::RebuildWifi);
+        r.failed(Action::RebuildWifi, 180000, 0);
+        s.ip_ready = true; r.poll(s, 181000, 0);
+        s.ip_ready = false; r.poll(s, 182000, 0);
+        s.enabled = false; r.poll(s, 183000, 0);
+        s.enabled = true; r.poll(s, 184000, 0);
+        ++s.wifi_restart_attempts;
+        for (uint64_t now = 184250; now < 780000; now += 250)
+            assert(r.poll(s, now, 0).action != Action::RebuildWifi);
+    }
+    // 恢复过程中旧 START、关联、IP 和 MQTT 回调不能重新启用业务。
+    {
+        ConnectionState state; state.signals = station();
+        assert(state.begin_wifi_recovery(true));
+        state.signals.wifi_started = true; // 即使迟到 START 误设标志，恢复门控仍阻止旧 IP。
+        state.associated();
+        assert(!state.got_ip() && !state.mqtt_connected());
+        state.finish_wifi_recovery(false);
+        assert(state.wifi_recovering && !acquire_ip(state));
+        assert(state.begin_wifi_recovery(false));
+        state.finish_wifi_recovery(true);
+        assert(!state.wifi_recovering && acquire_ip(state));
+        assert(state.signals.wifi_rebuild_attempts == 1 && state.signals.wifi_restart_attempts == 1);
+    }
+    // 决定过期或主任务已申请暂停时，不允许接管当前连接。
+    {
+        ConnectionState state; state.signals = station(); acquire_ip(state);
+        const auto generation = state.wifi_generation;
+        assert(!state.begin_wifi_recovery(true));
+        assert(state.signals.ip_ready && state.wifi_generation == generation);
+        state.lost_ip(); state.signals.enabled = false;
+        assert(!state.begin_wifi_recovery(true));
+    }
+    std::cout << "29 network recovery test groups passed\n";
 }

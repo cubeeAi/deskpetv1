@@ -1,3 +1,17 @@
+# 固定 12×12 连续位资源；长度错误时拒绝编译，避免混用旧格式。
+function(deskpet_verify_packed_font FONT_NAME FONT_BYTES)
+    file(SIZE "${CMAKE_CURRENT_LIST_DIR}/assets/cjk_${FONT_NAME}_12_packed.bin" ACTUAL_FONT_BYTES)
+    if(NOT ACTUAL_FONT_BYTES EQUAL FONT_BYTES)
+        message(FATAL_ERROR "字库 ${FONT_NAME} 的 packed 格式长度错误")
+    endif()
+endfunction()
+
+if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+    deskpet_verify_packed_font("3000_303f" 1152)
+    deskpet_verify_packed_font("3400_9fff" 497664)
+    deskpet_verify_packed_font("ff00_ffef" 4320)
+endif()
+
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)
     set(DESKBUDDY_OTA_PUBLIC_KEY_FILE "${CMAKE_CURRENT_LIST_DIR}/services/ota/trusted_public_key.pem" CACHE FILEPATH "OTA SPKI P-256 信任公钥")
     set(DESKBUDDY_OTA_PUBLIC_KEY_PEM "")
@@ -29,6 +43,8 @@ idf_component_register(
         "services/app_services.cpp"
         "services/network_recovery.cpp"
         "services/network_manager.cpp"
+        "services/network_wifi_driver.cpp"
+        "services/network_fault_store.cpp"
         "services/device_config.cpp"
         "services/mood_controller.cpp"
         "services/mqtt_protocol.cpp"
@@ -41,7 +57,7 @@ idf_component_register(
         "ui/touch_gesture.cpp"
     INCLUDE_DIRS "." "include"
     PRIV_INCLUDE_DIRS "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_BINARY_DIR}/generated"
-    EMBED_FILES "assets/cjk_3000_303f_12.bin" "assets/cjk_3400_9fff_12.bin" "assets/cjk_ff00_ffef_12.bin" "assets/wifi_setup.html"
+    EMBED_FILES "assets/cjk_3000_303f_12_packed.bin" "assets/cjk_3400_9fff_12_packed.bin" "assets/cjk_ff00_ffef_12_packed.bin" "assets/wifi_setup.html"
     REQUIRES app_update bootloader_support efuse esp_partition esp_http_client mbedtls esp-tls driver esp_event esp_http_server esp_netif esp_timer esp_wifi json lwip mqtt nvs_flash
 )
 

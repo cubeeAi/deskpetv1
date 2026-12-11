@@ -1,0 +1,20 @@
+menu "Deskpet Wi-Fi recovery diagnostics"
+
+config DESKPET_WIFI_TX_POWER_QDBM
+    int "Station TX power experiment (0 keeps existing power, otherwise quarter-dBm)"
+    range 0 84
+    default 0
+    help
+        默认 0 保持当前无线参数。仅用于单变量对照，不能与其他无线参数同时调整。
+        非零值必须为 8..84，单位 0.25 dBm；例如 52 对应 13 dBm 档位。
+        SDK 会量化并受国家配置限制，实际值必须以运行时读取结果为准。
+
+config DESKPET_SIZE_OPTIMIZATION
+    bool "Compile for size while retaining SDK diagnostics"
+    depends on COMPILER_OPTIMIZATION_DEBUG
+    default y
+    help
+        保留 SDK 调试配置及任务返回检查，仅由项目 CMake 将 -Og 替换为 -Os。
+        构建验证必须检查生效编译命令及任务包装函数，不能只查看配置名称。
+
+endmenu

@@ -12,6 +12,8 @@ void network_manager_resume();
 void network_manager_attach_mqtt(esp_mqtt_client_handle_t client);
 void network_manager_detach_mqtt(); // Caller must first pause the worker.
 void network_manager_wifi_started();
+// STA_CONNECTED 只代表关联完成；获取 IP 和业务就绪继续独立推进。
+void network_manager_wifi_associated();
 void network_manager_wifi_stopped();
 void network_manager_wifi_disconnected(int reason);
 bool network_manager_got_ip();

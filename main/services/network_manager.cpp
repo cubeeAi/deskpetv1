@@ -1,5 +1,8 @@
 #include "services/network_manager.h"
 #include "services/network_recovery.h"
+#include "services/network_wifi_driver.h"
+#include "services/network_fault_store.h"
+#include <cstring>
 #include "app/app_types.h"
 #include "services/ota/deskbuddy_ota.h"
 #include "network_build_info.h"
@@ -7,6 +10,7 @@
 
 extern "C" {
 #include "esp_app_desc.h"
+#include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
@@ -18,10 +22,22 @@ extern "C" {
 namespace {
 constexpr char kNetworkTag[] = "deskbuddy_net";
 constexpr EventBits_t kPaused = BIT0;
+constexpr EventBits_t kFence = BIT1;
+constexpr EventBits_t kWifiLifecycle = BIT2;
+ESP_EVENT_DEFINE_BASE(kNetworkFenceEvent);
+esp_event_handler_instance_t s_fence_handler;
 portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 struct Mailbox : deskbuddy_network::ConnectionState {
     esp_mqtt_client_handle_t client = nullptr;
     int wifi_reason = 0;
+    uint64_t wifi_attempt_at_ms = 0;
+    uint64_t wifi_associated_at_ms = 0;
+    uint64_t ip_acquired_at_ms = 0;
+    uint64_t dhcp_started_at_ms = 0;
+    uint32_t fence_request = 0;
+    uint32_t fence_ack = 0;
+    uint32_t wifi_start_events = 0;
+    uint32_t wifi_stop_events = 0;
     uint32_t errors = 0;
     uint64_t error_at_ms = 0;
     uint64_t mqtt_connected_at_ms = 0;
@@ -48,6 +64,71 @@ Mailbox snapshot()
 }
 void wake() { if (s_worker) xTaskNotifyGive(s_worker); }
 
+// 默认事件队列按顺序执行本地栅栏；回调只确认序号，不调用 SDK 或执行 I/O。
+void fence_handler(void *, esp_event_base_t, int32_t, void *data)
+{
+    if (!data) return;
+    uint32_t ticket;
+    std::memcpy(&ticket, data, sizeof(ticket));
+    portENTER_CRITICAL(&s_lock);
+    s_mailbox.fence_ack = ticket;
+    portEXIT_CRITICAL(&s_lock);
+    xEventGroupSetBits(s_control, kFence);
+}
+
+// worker 独占生命周期等待；SDK 事件没有代次字段，先等预期事件再排空队列。
+// 每阶段最多等待 1.5 秒，SDK 同步 API 自身的内部阻塞无法在这里强制取消。
+bool fence_default_events(WifiDriverStep phase, bool expect_event)
+{
+    static uint32_t stop_baseline = 0;
+    static uint32_t start_baseline = 0;
+    const uint64_t deadline = now_ms() + 1500;
+    if (expect_event) {
+        while (true) {
+            const Mailbox state = snapshot();
+            const bool arrived = phase == WifiDriverStep::FenceStopped
+                ? state.wifi_stop_events != stop_baseline : state.wifi_start_events != start_baseline;
+            if (arrived) break;
+            if (now_ms() >= deadline) return false;
+            xEventGroupWaitBits(s_control, kWifiLifecycle, pdTRUE, pdTRUE, pdMS_TO_TICKS(50));
+        }
+    }
+    portENTER_CRITICAL(&s_lock);
+    const uint32_t ticket = ++s_mailbox.fence_request;
+    portEXIT_CRITICAL(&s_lock);
+    if (now_ms() >= deadline ||
+        esp_event_post(kNetworkFenceEvent, 0, &ticket, sizeof(ticket), pdMS_TO_TICKS(50)) != ESP_OK) return false;
+    while (now_ms() < deadline) {
+        const Mailbox state = snapshot();
+        if (state.fence_ack == ticket) {
+            // STOP 后才建立 START 基线，迟到的旧 START 不能充当本轮启动确认。
+            if (phase == WifiDriverStep::FenceBefore) stop_baseline = state.wifi_stop_events;
+            if (phase == WifiDriverStep::FenceStopped) start_baseline = state.wifi_start_events;
+            return true;
+        }
+        xEventGroupWaitBits(s_control, kFence, pdTRUE, pdTRUE, pdMS_TO_TICKS(50));
+    }
+    return false;
+}
+
+// 在真正执行恢复前重新检查 IP、DHCP 进展、OTA 和暂停请求，防止使用过期决定。
+bool claim_wifi_recovery(bool rebuild)
+{
+    if (deskbuddy_ota_busy()) return false;
+    const uint64_t now = now_ms();
+    portENTER_CRITICAL(&s_lock);
+    const bool dhcp_progress = s_mailbox.signals.wifi_associated &&
+        now - s_mailbox.wifi_associated_at_ms < 60000;
+    const bool claimed = !dhcp_progress && s_mailbox.begin_wifi_recovery(rebuild);
+    if (claimed) {
+        g_wifi_connected.store(false);
+        g_mqtt_connected.store(false);
+    }
+    portEXIT_CRITICAL(&s_lock);
+    if (claimed) xEventGroupClearBits(g_wifi_event_group, kWifiConnectedBit);
+    return claimed;
+}
+
 const char *reason_name(int reason)
 {
     switch (reason) {
@@ -66,6 +147,7 @@ const char *reason_name(int reason)
     }
 }
 
+// 采样仅由 worker 执行；关联前不伪造信号，旧 RSSI 始终带有年龄和有效标记。
 void log_health(const Mailbox &state, const deskbuddy_network::Recovery &policy)
 {
     static int rssi = 0;
@@ -73,13 +155,18 @@ void log_health(const Mailbox &state, const deskbuddy_network::Recovery &policy)
     static uint64_t rssi_at = 0;
     const uint64_t now = now_ms();
     wifi_ap_record_t ap{};
-    if (state.signals.ip_ready && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+    const bool ap_valid = state.signals.wifi_associated && esp_wifi_sta_get_ap_info(&ap) == ESP_OK;
+    if (ap_valid) {
         rssi = ap.rssi;
         channel = ap.primary;
         rssi_at = now;
     }
     wifi_ps_type_t ps = WIFI_PS_NONE;
     const esp_err_t ps_result = esp_wifi_get_ps(&ps);
+    int8_t tx_power = 0;
+    const esp_err_t tx_result = esp_wifi_get_max_tx_power(&tx_power);
+    const char *phase = state.wifi_recovering ? "driver_recovery" : state.signals.ip_ready ? "ip_ready" :
+        state.signals.wifi_associated ? "dhcp" : "joining";
     const int outbox = state.client ? esp_mqtt_client_get_outbox_size(state.client) : 0;
     const TaskHandle_t ota = xTaskGetHandle("deskbuddy_ota");
     const TaskHandle_t mqtt = state.client ? xTaskGetHandle("mqtt_task") : nullptr;
@@ -90,6 +177,8 @@ void log_health(const Mailbox &state, const deskbuddy_network::Recovery &policy)
         "wifi_failures=%lu mqtt_failures=%lu wifi_offline_ms=%llu mqtt_stage_offline_ms=%llu "
         "suback_mask=%u subscription_failed=%d mqtt_session_ms=%llu mqtt_rx_age_ms=%lld mqtt_rx_events=%lu "
         "rssi_valid=%d rssi=%d channel=%d rssi_age_ms=%llu ps=%d outbox_bytes=%d "
+        "wifi_phase=%s wifi_associated=%d wifi_restarts=%lu wifi_rebuilds=%lu tx_power_qdbm=%d "
+        "join_to_assoc_ms=%llu dhcp_ms=%llu "
         "heap_free=%u heap_min=%u heap_largest=%u app_stack_free=%u net_stack_free=%u ota_stack_free=%d mqtt_stack_free=%d",
         static_cast<unsigned long long>(now), state.signals.ip_ready, state.signals.mqtt_ready, state.signals.mqtt_connected,
         state.signals.mqtt_waiting, state.wifi_reason, reason_name(state.wifi_reason),
@@ -101,13 +190,26 @@ void log_health(const Mailbox &state, const deskbuddy_network::Recovery &policy)
         static_cast<unsigned long long>(state.signals.mqtt_connected ? now - state.mqtt_connected_at_ms : 0),
         state.mqtt_received_at_ms ? static_cast<long long>(now - state.mqtt_received_at_ms) : -1LL,
         static_cast<unsigned long>(state.mqtt_receive_events),
-        rssi_at != 0, rssi, channel, static_cast<unsigned long long>(rssi_at ? now - rssi_at : 0),
+        ap_valid, rssi, channel, static_cast<unsigned long long>(rssi_at ? now - rssi_at : 0),
         ps_result == ESP_OK ? static_cast<int>(ps) : -1, outbox,
+        phase, state.signals.wifi_associated,
+        static_cast<unsigned long>(state.signals.wifi_restart_attempts),
+        static_cast<unsigned long>(state.signals.wifi_rebuild_attempts),
+        tx_result == ESP_OK ? static_cast<int>(tx_power) : -1,
+        static_cast<unsigned long long>(state.wifi_attempt_at_ms && state.wifi_associated_at_ms >= state.wifi_attempt_at_ms
+            ? state.wifi_associated_at_ms - state.wifi_attempt_at_ms : 0),
+        static_cast<unsigned long long>(state.signals.wifi_associated && state.dhcp_started_at_ms
+            ? (state.signals.ip_ready ? state.ip_acquired_at_ms : now) - state.dhcp_started_at_ms : 0),
         static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
         static_cast<unsigned>(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
         static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
         static_cast<unsigned>(uxTaskGetStackHighWaterMark(s_application)),
         static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)), ota_stack, mqtt_stack);
+    if (ap_valid) {
+        ESP_LOGI(kNetworkTag, "wifi_radio bssid=%02x:%02x:%02x:%02x:%02x:%02x channel=%u authmode=%d",
+            ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5],
+            static_cast<unsigned>(ap.primary), static_cast<int>(ap.authmode));
+    }
     if (state.errors) {
         const bool tcp = state.error.error_type == MQTT_ERROR_TYPE_TCP_TRANSPORT;
         ESP_LOGW(kNetworkTag,
@@ -147,9 +249,23 @@ void log_build()
         DESKPET_SOURCE_SHA256, DESKPET_CONFIG_SHA256, elf);
 }
 
+// 单一恢复执行者拥有所有 SDK 恢复动作和摘要 I/O，与主任务通过暂停确认交接。
 void worker(void *)
 {
     deskbuddy_network::Recovery policy;
+    NetworkFaultStore fault_store;
+    NetworkFaultRecord previous{};
+    const esp_err_t previous_result = fault_store.load(previous);
+    ESP_LOGI(kNetworkTag, "fault_previous status=%s", esp_err_to_name(previous_result));
+    if (previous_result == ESP_OK) {
+        ESP_LOGW(kNetworkTag, "fault_previous phase=%lu step=%lu result=0x%x reason=%ld offline_ms=%llu "
+            "wifi_restarts=%lu wifi_rebuilds=%lu source=%s config=%s",
+            static_cast<unsigned long>(previous.phase), static_cast<unsigned long>(previous.step),
+            static_cast<unsigned>(previous.result), static_cast<long>(previous.wifi_reason),
+            static_cast<unsigned long long>(previous.offline_ms),
+            static_cast<unsigned long>(previous.wifi_restarts), static_cast<unsigned long>(previous.wifi_rebuilds),
+            previous.source_sha256, previous.config_sha256);
+    }
     uint64_t last_health = 0;
     bool logged = false;
     bool previous_ip = false;
@@ -207,8 +323,15 @@ void worker(void *)
         }
         esp_err_t result = ESP_OK;
         if (decision.action == Action::ConnectWifi) {
-            result = esp_wifi_connect();
-            ESP_LOGI(kNetworkTag, "wifi_connect_attempt result=%s", esp_err_to_name(result));
+            portENTER_CRITICAL(&s_lock);
+            const bool needed = s_mailbox.signals.enabled && s_mailbox.signals.wifi_started &&
+                !s_mailbox.signals.ip_ready && !s_mailbox.signals.wifi_associated && !s_mailbox.wifi_recovering;
+            if (needed) s_mailbox.wifi_attempt_at_ms = now_ms();
+            portEXIT_CRITICAL(&s_lock);
+            if (needed) {
+                result = esp_wifi_connect();
+                ESP_LOGI(kNetworkTag, "wifi_connect_attempt result=%s", esp_err_to_name(result));
+            }
         } else if (decision.action == Action::ReconnectMqtt && state.client) {
             // Clear before the API: a fast failure callback must not be overwritten.
             portENTER_CRITICAL(&s_lock);
@@ -221,22 +344,39 @@ void worker(void *)
                 portEXIT_CRITICAL(&s_lock);
             }
             ESP_LOGI(kNetworkTag, "mqtt_reconnect_attempt result=%s", esp_err_to_name(result));
-        } else if (decision.action == Action::RestartWifi) {
-            ESP_LOGW(kNetworkTag, "recovery action=wifi_stop_start cause=no_ip_60s");
-            portENTER_CRITICAL(&s_lock);
-            ++s_mailbox.wifi_generation;
-            s_mailbox.signals.ip_ready = false;
-            s_mailbox.signals.wifi_started = false;
-            s_mailbox.signals.mqtt_connected = false;
-            s_mailbox.reset_mqtt_readiness();
-            s_mailbox.disconnect_requested = s_mailbox.transport_connected;
-            portEXIT_CRITICAL(&s_lock);
-            g_wifi_connected.store(false);
-            g_mqtt_connected.store(false);
-            xEventGroupClearBits(g_wifi_event_group, kWifiConnectedBit);
-            result = esp_wifi_stop();
-            if (result == ESP_OK || result == ESP_ERR_WIFI_NOT_STARTED) result = esp_wifi_start();
-            ESP_LOGW(kNetworkTag, "recovery wifi_stop_start result=%s", esp_err_to_name(result));
+        } else if (decision.action == Action::RestartWifi || decision.action == Action::RebuildWifi) {
+            const bool rebuild = decision.action == Action::RebuildWifi;
+            const WifiDriverResult report = recover_station_driver(rebuild, fence_default_events, claim_wifi_recovery);
+            result = report.error;
+            const bool claimed = static_cast<unsigned>(report.step) >= static_cast<unsigned>(WifiDriverStep::Stop);
+            if (claimed) {
+                portENTER_CRITICAL(&s_lock);
+                s_mailbox.finish_wifi_recovery(report.started);
+                portEXIT_CRITICAL(&s_lock);
+            }
+            ESP_LOGW(kNetworkTag, "recovery action=%s step=%s result=%s started=%d claimed=%d",
+                rebuild ? "wifi_driver_rebuild" : "wifi_stop_start", wifi_driver_step_name(report.step),
+                esp_err_to_name(result), report.started, claimed);
+            if (rebuild && report.step != WifiDriverStep::Claim) {
+                // 单次写入包含失败前的阶段和动作结果；不在 health 或事件回调里写 Flash。
+                NetworkFaultRecord record{};
+                const Mailbox after = snapshot();
+                record.phase = state.signals.wifi_associated ? 2 : 1;
+                record.step = static_cast<uint32_t>(report.step);
+                record.result = result;
+                record.wifi_reason = after.wifi_reason;
+                record.wifi_failures = after.signals.wifi_failures;
+                record.wifi_restarts = after.signals.wifi_restart_attempts;
+                record.wifi_rebuilds = after.signals.wifi_rebuild_attempts;
+                record.uptime_ms = now_ms();
+                record.offline_ms = policy.wifi_offline_ms(record.uptime_ms);
+                int8_t power = 0;
+                if (esp_wifi_get_max_tx_power(&power) == ESP_OK) record.tx_power_qdbm = power;
+                snprintf(record.source_sha256, sizeof(record.source_sha256), "%s", DESKPET_SOURCE_SHA256);
+                snprintf(record.config_sha256, sizeof(record.config_sha256), "%s", DESKPET_CONFIG_SHA256);
+                const esp_err_t saved = fault_store.save(record, record.uptime_ms);
+                ESP_LOGI(kNetworkTag, "fault_saved status=%s", esp_err_to_name(saved));
+            }
         }
         if (result != ESP_OK) policy.failed(decision.action, now_ms(), esp_random());
         const bool changed_error = state.errors &&
@@ -247,8 +387,8 @@ void worker(void *)
              state.error.esp_transport_sock_errno != reported_error.esp_transport_sock_errno ||
              state.error.connect_return_code != reported_error.connect_return_code);
         if (!logged || changed_error || now - last_health >= 30000 || state.signals.ip_ready != previous_ip ||
-            state.signals.mqtt_ready != previous_mqtt || state.signals.mqtt_connected != previous_transport || decision.action == Action::RestartWifi) {
-            log_health(state, policy);
+            state.signals.mqtt_ready != previous_mqtt || state.signals.mqtt_connected != previous_transport || decision.action == Action::RestartWifi || decision.action == Action::RebuildWifi) {
+            log_health(snapshot(), policy);
             reported_errors = state.errors;
             reported_error = state.error;
             logged = true;
@@ -262,6 +402,7 @@ void worker(void *)
 }
 } // namespace
 
+// 创建一次网络 worker 和事件栅栏回调；失败清理本次分配，不重复初始化全局网络栈。
 esp_err_t network_manager_init()
 {
     if (s_worker) return ESP_ERR_INVALID_STATE;
@@ -269,7 +410,15 @@ esp_err_t network_manager_init()
     s_control = xEventGroupCreate();
     if (!s_control) return ESP_ERR_NO_MEM;
     xEventGroupSetBits(s_control, kPaused);
-    if (xTaskCreate(worker, "deskbuddy_net", 4096, nullptr, 4, &s_worker) != pdPASS) {
+    const esp_err_t registered = esp_event_handler_instance_register(
+        kNetworkFenceEvent, 0, fence_handler, nullptr, &s_fence_handler);
+    if (registered != ESP_OK) {
+        vEventGroupDelete(s_control);
+        s_control = nullptr;
+        return registered;
+    }
+    if (xTaskCreate(worker, "deskbuddy_net", 6144, nullptr, 4, &s_worker) != pdPASS) {
+        esp_event_handler_instance_unregister(kNetworkFenceEvent, 0, s_fence_handler);
         vEventGroupDelete(s_control);
         s_control = nullptr;
         return ESP_ERR_NO_MEM;
@@ -333,24 +482,46 @@ void network_manager_detach_mqtt()
 void network_manager_wifi_started()
 {
     portENTER_CRITICAL(&s_lock);
-    s_mailbox.signals.wifi_started = true;
+    ++s_mailbox.wifi_start_events;
+    if (!s_mailbox.wifi_recovering) s_mailbox.signals.wifi_started = true;
+    portEXIT_CRITICAL(&s_lock);
+    xEventGroupSetBits(s_control, kWifiLifecycle);
+    wake();
+}
+
+// 已关联事件提供可核实的进展，时间戳由 worker 在 health 中计算耗时。
+void network_manager_wifi_associated()
+{
+    portENTER_CRITICAL(&s_lock);
+    if (s_mailbox.associated()) {
+        s_mailbox.wifi_associated_at_ms = now_ms();
+        s_mailbox.dhcp_started_at_ms = s_mailbox.wifi_associated_at_ms;
+    }
     portEXIT_CRITICAL(&s_lock);
     wake();
 }
 
 void network_manager_wifi_stopped()
 {
-    network_manager_lost_ip();
     portENTER_CRITICAL(&s_lock);
-    s_mailbox.signals.wifi_started = false;
+    ++s_mailbox.wifi_stop_events;
+    if (!s_mailbox.wifi_recovering) {
+        s_mailbox.signals.wifi_started = false;
+        s_mailbox.signals.wifi_associated = false;
+    }
     portEXIT_CRITICAL(&s_lock);
+    xEventGroupSetBits(s_control, kWifiLifecycle);
+    network_manager_lost_ip();
 }
 
 void network_manager_wifi_disconnected(int reason)
 {
     portENTER_CRITICAL(&s_lock);
-    s_mailbox.wifi_reason = reason;
-    ++s_mailbox.signals.wifi_failures;
+    if (!s_mailbox.wifi_recovering) {
+        s_mailbox.wifi_reason = reason;
+        ++s_mailbox.signals.wifi_failures;
+        s_mailbox.signals.wifi_associated = false;
+    }
     portEXIT_CRITICAL(&s_lock);
     network_manager_lost_ip();
 }
@@ -358,7 +529,12 @@ void network_manager_wifi_disconnected(int reason)
 void network_manager_lost_ip()
 {
     portENTER_CRITICAL(&s_lock);
-    s_mailbox.lost_ip();
+    if (!s_mailbox.wifi_recovering) {
+        // 仍关联时丢失 IP 是新的 DHCP 阶段，不把此前在线时长算成 DHCP 耗时。
+        if (s_mailbox.signals.ip_ready && s_mailbox.signals.wifi_associated)
+            s_mailbox.dhcp_started_at_ms = now_ms();
+        s_mailbox.lost_ip();
+    }
     g_wifi_connected.store(false);
     g_mqtt_connected.store(false);
     portEXIT_CRITICAL(&s_lock);
@@ -370,8 +546,13 @@ void network_manager_lost_ip()
 bool network_manager_got_ip()
 {
     portENTER_CRITICAL(&s_lock);
+    const bool already_had_ip = s_mailbox.signals.ip_ready;
     const bool accepted = s_mailbox.got_ip();
-    if (accepted) g_wifi_connected.store(true);
+    if (accepted) {
+        g_wifi_connected.store(true);
+        // 重复 GOT_IP 不延长本次 DHCP 耗时。
+        if (!already_had_ip) s_mailbox.ip_acquired_at_ms = now_ms();
+    }
     portEXIT_CRITICAL(&s_lock);
     if (!accepted) return false;
     xEventGroupSetBits(g_wifi_event_group, kWifiConnectedBit);

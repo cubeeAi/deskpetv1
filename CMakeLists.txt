@@ -13,6 +13,16 @@ idf_build_set_property(MINIMAL_BUILD ON)
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated")
 project(deskpetv1)
 
+# 固定 SDK 的原生 SIZE 档会移除任务返回检查，保留调试依赖并单独选择 -Os。
+# 使用 SDK 构建属性，不修改上游 Kconfig；不再含 -Og 时拒绝静默失效。
+if(CONFIG_DESKPET_SIZE_OPTIMIZATION)
+    idf_build_get_property(DESKPET_COMPILE_OPTIONS COMPILE_OPTIONS)
+    if(NOT "-Og" IN_LIST DESKPET_COMPILE_OPTIONS)
+        message(FATAL_ERROR "当前 SDK 编译选项不含 -Og，请重新核对体积优化接入")
+    endif()
+    idf_build_replace_option_from_property(COMPILE_OPTIONS "-Og" "-Os")
+endif()
+
 # Record local project sources and configuration, including untracked additions.
 execute_process(COMMAND git -C "${CMAKE_CURRENT_LIST_DIR}" rev-parse HEAD
     OUTPUT_VARIABLE DESKPET_GIT_REVISION OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)

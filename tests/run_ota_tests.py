@@ -12,6 +12,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--idf-path', required=True)
     parser.add_argument('--compiler', default='gcc')
+    parser.add_argument('--optimize-size', action='store_true')
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     source = root / 'main/services/ota'
@@ -40,6 +41,9 @@ def main():
     tls = Path(args.idf_path) / 'components/mbedtls/mbedtls'
     common = [compiler, '-std=c11', '-Wall', '-Wextra', '-DCJSON_HIDE_SYMBOLS',
               '-DMBEDTLS_CONFIG_FILE="ota_mbedtls_config.h"']
+    # 与最终固件相同的优化档下验证生产协议、验签及持久化状态机。
+    if args.optimize_size:
+        common += ['-Os']
     for include in [tests / 'stubs', fixture, source, tests, json_dir, tls / 'include', tls / 'library']:
         common += ['-I', include]
     names = ['asn1parse', 'asn1write', 'base64', 'bignum', 'bignum_core', 'bignum_mod',

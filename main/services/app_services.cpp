@@ -1,5 +1,6 @@
 #include "services/app_services.h"
 #include "services/network_manager.h"
+#include "services/network_wifi_driver.h"
 #include "services/mqtt_protocol.h"
 #include "services/thing_model.h"
 #include "ui/ui_runtime.h"
@@ -32,12 +33,19 @@ extern "C" {
 #include "esp_sntp.h"
 #include "esp_system.h"
 #include "esp_wifi.h"
+#include "lwip/sockets.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "cJSON.h"
 extern const char _binary_wifi_setup_html_start[];
 extern const char _binary_wifi_setup_html_end[];
 }
+
+// 配网试连独立于暂停中的网络 worker，由 HTTP 任务等待 STA 事件。
+constexpr EventBits_t kConfigTrialIpBit = BIT2;
+constexpr EventBits_t kConfigTrialFailedBit = BIT3;
+constexpr EventBits_t kConfigTrialStaStoppedBit = BIT4;
+static std::atomic_bool s_config_trial_active{false};
 
 // 保存开发默认值及量产 NVS 连接配置，密钥只用于 MQTT CONNECT 鉴权。
 struct FactoryMqttConfig {
@@ -172,6 +180,44 @@ void load_factory_mqtt_config()
         g_factory_mqtt.loaded_from_factory_nvs ? "factory_nvs" : "firmware_default");
 }
 
+// 配网使用独立的单条 NVS 记录，一次更新 SSID 和密码，避免掉电时两者来自不同提交。
+constexpr char kWifiCredentialsKey[] = "wifi_v1";
+struct SavedWifiCredentials {
+    char ssid[33];
+    char pass[65];
+};
+
+// 优先读取新版记录；旧固件保存的两个字符串仍可用于正常启动。
+static void load_wifi_credentials(nvs_handle_t handle)
+{
+    SavedWifiCredentials saved{};
+    size_t size = sizeof(saved);
+    const esp_err_t err = nvs_get_blob(handle, kWifiCredentialsKey, &saved, &size);
+    if (err == ESP_OK && size == sizeof(saved) &&
+        std::memchr(saved.ssid, 0, sizeof(saved.ssid)) && std::memchr(saved.pass, 0, sizeof(saved.pass)) &&
+        set_wifi_credentials(&g_config, saved.ssid, saved.pass, nullptr)) {
+        return;
+    }
+    if (err != ESP_ERR_NVS_NOT_FOUND) ESP_LOGW(kTag, "Wi-Fi record unavailable or invalid: %s", esp_err_to_name(err));
+    g_config.ssid = read_nvs_string(handle, "ssid");
+    g_config.pass = read_nvs_string(handle, "pass");
+}
+
+// 只在试连成功后保存已经过校验的凭据；位置、天气设置和出厂身份不参与写入。
+static esp_err_t save_wifi_credentials(const DeviceConfig &config)
+{
+    SavedWifiCredentials saved{};
+    config.ssid.copy(saved.ssid, sizeof(saved.ssid) - 1);
+    config.pass.copy(saved.pass, sizeof(saved.pass) - 1);
+    nvs_handle_t handle = 0;
+    esp_err_t err = nvs_open(kConfigNamespace, NVS_READWRITE, &handle);
+    if (err != ESP_OK) return err;
+    err = nvs_set_blob(handle, kWifiCredentialsKey, &saved, sizeof(saved));
+    if (err == ESP_OK) err = nvs_commit(handle);
+    nvs_close(handle);
+    return err;
+}
+
 void load_config()
 {
     nvs_handle_t handle = 0;
@@ -183,8 +229,7 @@ void load_config()
         return;
     }
 
-    g_config.ssid = read_nvs_string(handle, "ssid");
-    g_config.pass = read_nvs_string(handle, "pass");
+    load_wifi_credentials(handle);
     g_config.city = read_nvs_string(handle, "city");
     g_config.latitude = read_nvs_string(handle, "lat");
     g_config.longitude = read_nvs_string(handle, "lon");
@@ -229,6 +274,7 @@ void load_config()
         g_factory_mqtt.loaded_from_factory_nvs ? "factory_nvs" : "firmware_default");
 }
 
+// 保存位置和天气设置，联网凭据由配网的独立记录管理。
 esp_err_t save_config(const DeviceConfig &config)
 {
     nvs_handle_t handle = 0;
@@ -237,25 +283,21 @@ esp_err_t save_config(const DeviceConfig &config)
         return err;
     }
 
-    err = nvs_set_str(handle, "ssid", config.ssid.c_str());
-    if (err == ESP_OK) err = nvs_set_str(handle, "pass", config.pass.c_str());
-    if (err == ESP_OK) {
-        double latitude = 0, longitude = 0;
-        cJSON *object = cJSON_CreateObject();
-        if (!object) err = ESP_ERR_NO_MEM;
-        else if (parse_double_string(config.latitude, &latitude) && parse_double_string(config.longitude, &longitude) &&
-                 std::isfinite(latitude) && std::isfinite(longitude) && latitude >= -90 && latitude <= 90 &&
-                 longitude >= -180 && longitude <= 180 && thing_model::posix_timezone(config.tz)) {
-            cJSON_AddStringToObject(object, "city", config.city.c_str());
-            cJSON_AddNumberToObject(object, "latitude", latitude); cJSON_AddNumberToObject(object, "longitude", longitude);
-            cJSON_AddStringToObject(object, "timezone", config.tz.c_str());
-            char *json = cJSON_PrintUnformatted(object);
-            err = json ? nvs_set_str(handle, "location_v1", json) : ESP_ERR_NO_MEM; cJSON_free(json);
-        } else if (config.latitude.empty() && config.longitude.empty()) {
-            err = nvs_set_str(handle, "location_v1", "null");
-        } else err = ESP_ERR_INVALID_ARG;
-        cJSON_Delete(object);
-    }
+    double latitude = 0, longitude = 0;
+    cJSON *object = cJSON_CreateObject();
+    if (!object) err = ESP_ERR_NO_MEM;
+    else if (parse_double_string(config.latitude, &latitude) && parse_double_string(config.longitude, &longitude) &&
+             std::isfinite(latitude) && std::isfinite(longitude) && latitude >= -90 && latitude <= 90 &&
+             longitude >= -180 && longitude <= 180 && thing_model::posix_timezone(config.tz)) {
+        cJSON_AddStringToObject(object, "city", config.city.c_str());
+        cJSON_AddNumberToObject(object, "latitude", latitude); cJSON_AddNumberToObject(object, "longitude", longitude);
+        cJSON_AddStringToObject(object, "timezone", config.tz.c_str());
+        char *json = cJSON_PrintUnformatted(object);
+        err = json ? nvs_set_str(handle, "location_v1", json) : ESP_ERR_NO_MEM; cJSON_free(json);
+    } else if (config.latitude.empty() && config.longitude.empty()) {
+        err = nvs_set_str(handle, "location_v1", "null");
+    } else err = ESP_ERR_INVALID_ARG;
+    cJSON_Delete(object);
     if (err == ESP_OK) err = nvs_set_str(handle, "weather_theme", config.weather_theme.c_str());
     if (err == ESP_OK) err = nvs_commit(handle);
     nvs_close(handle);
@@ -291,8 +333,8 @@ void schedule_restart()
 {
     if (deskbuddy_ota_busy()) return;
     ESP_LOGI(kTag, "restart scheduled in %lu ms", kRestartDelayMs);
-    g_restart_requested.store(true);
     g_restart_requested_at.store(millis());
+    g_restart_requested.store(true);
 }
 
 void maybe_restart()
@@ -408,7 +450,11 @@ void init_wifi_stack()
     auto wifi_handler = [](void *, esp_event_base_t event_base, int32_t event_id, void *event_data) {
         if (event_base == WIFI_EVENT) {
             if (event_id == WIFI_EVENT_STA_START) network_manager_wifi_started();
-            else if (event_id == WIFI_EVENT_STA_STOP) network_manager_wifi_stopped();
+            else if (event_id == WIFI_EVENT_STA_STOP) {
+                network_manager_wifi_stopped();
+                xEventGroupSetBits(g_wifi_event_group, kConfigTrialStaStoppedBit);
+            }
+            else if (event_id == WIFI_EVENT_STA_CONNECTED) network_manager_wifi_associated();
             else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
                 const auto *event = static_cast<const wifi_event_sta_disconnected_t *>(event_data);
                 const int reason = event ? static_cast<int>(event->reason) : 0;
@@ -416,10 +462,17 @@ void init_wifi_stack()
                 ++g_mqtt.wifi_retry_count;
                 ESP_LOGW(kTag, "wifi disconnected: reason=%d", reason);
                 network_manager_wifi_disconnected(reason);
+                if (s_config_trial_active.load()) {
+                    xEventGroupClearBits(g_wifi_event_group, kConfigTrialIpBit);
+                    xEventGroupSetBits(g_wifi_event_group, kConfigTrialFailedBit);
+                }
             }
         } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+            const auto *event = static_cast<const ip_event_got_ip_t *>(event_data);
+            if (s_config_trial_active.load() && event && event->esp_netif == g_sta_netif && event->ip_info.ip.addr) {
+                xEventGroupSetBits(g_wifi_event_group, kConfigTrialIpBit);
+            }
             if (network_manager_got_ip()) {
-                const auto *event = static_cast<const ip_event_got_ip_t *>(event_data);
                 if (event) ESP_LOGI(kTag, "got ip: " IPSTR, IP2STR(&event->ip_info.ip));
                 g_mqtt.wifi_retry_count.store(0);
             }
@@ -1375,6 +1428,18 @@ void log_visible_wifi_networks()
     }
 }
 
+// 正常联网与配网试连使用相同的 STA 参数；满长 SSID 和十六进制 PSK 无需结尾零。
+static bool make_station_config(const DeviceConfig &config, wifi_config_t &wifi_config)
+{
+    if (!copy_wifi_ssid_bytes(wifi_config.sta.ssid, sizeof(wifi_config.sta.ssid), config.ssid) ||
+        config.pass.size() > sizeof(wifi_config.sta.password)) {
+        return false;
+    }
+    std::memcpy(wifi_config.sta.password, config.pass.data(), config.pass.size());
+    wifi_config.sta.pmf_cfg.capable = true;
+    return true;
+}
+
 StationConnectResult connect_station(const DeviceConfig &config)
 {
     ESP_LOGI(
@@ -1396,18 +1461,16 @@ StationConnectResult connect_station(const DeviceConfig &config)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
 
     wifi_config_t wifi_config = {};
-    if (!copy_wifi_ssid_bytes(wifi_config.sta.ssid, sizeof(wifi_config.sta.ssid), config.ssid)) {
-        ESP_LOGE(kTag, "cannot connect: ssid byte length exceeds ESP32 limit");
+    if (!make_station_config(config, wifi_config)) {
+        ESP_LOGE(kTag, "cannot connect: Wi-Fi credentials exceed ESP32 limits");
         return StationConnectResult::Failed;
     }
-    if (config.pass.size() > sizeof(wifi_config.sta.password)) return StationConnectResult::Failed;
-    // 64 位十六进制 PSK 可占满字段，不能用预留结尾零的字符串拷贝截断。
-    std::memcpy(wifi_config.sta.password, config.pass.data(), config.pass.size());
-    wifi_config.sta.pmf_cfg.capable = true;
-    wifi_config.sta.pmf_cfg.required = false;
 
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
+    // 对照选项仅覆盖 STA 发射功率；设置失败保留联网能力并明确记录。
+    const esp_err_t power_result = apply_station_tx_power();
+    if (power_result != ESP_OK) ESP_LOGE(kTag, "station TX power option failed: %s", esp_err_to_name(power_result));
     network_manager_resume();
 
     EventBits_t bits = xEventGroupWaitBits(
@@ -1520,11 +1583,49 @@ esp_err_t handle_config_scan(httpd_req_t *req)
     return sent;
 }
 
-// 配网仅接收联网字段，先校验再保存；保留终端配置、出厂身份与 OTA 信任信息。
+// HTTP 服务串行处理扫描和试连；热点继续运行，STA 凭据只进入 SDK 的 RAM 配置。
+static esp_err_t try_config_wifi(const DeviceConfig &candidate)
+{
+    wifi_config_t station{};
+    if (!make_station_config(candidate, station)) return ESP_ERR_INVALID_ARG;
+    esp_err_t result = esp_wifi_set_mode(WIFI_MODE_APSTA);
+    if (result == ESP_OK) result = esp_wifi_set_config(WIFI_IF_STA, &station);
+    if (result != ESP_OK) return result;
+
+    constexpr EventBits_t trial_bits = kConfigTrialIpBit | kConfigTrialFailedBit;
+    xEventGroupClearBits(g_wifi_event_group, trial_bits);
+    s_config_trial_active.store(true);
+    result = esp_wifi_connect();
+    if (result == ESP_OK) {
+        const EventBits_t bits = xEventGroupWaitBits(g_wifi_event_group, trial_bits, pdFALSE, pdFALSE,
+            pdMS_TO_TICKS(kWifiConnectTimeoutMs));
+        if ((bits & trial_bits) != kConfigTrialIpBit) result = ESP_ERR_WIFI_NOT_CONNECT;
+    }
+    s_config_trial_active.store(false);
+
+    // 结束本次 STA 和 DHCP，保留 AP。等旧 STA 的停止事件处理后再恢复扫描能力，
+    // 防止一次超时试连的迟到事件被下一次提交当作结果。
+    xEventGroupClearBits(g_wifi_event_group, kConfigTrialStaStoppedBit);
+    esp_err_t cleanup = esp_wifi_set_mode(WIFI_MODE_AP);
+    if (cleanup == ESP_OK) {
+        const EventBits_t bits = xEventGroupWaitBits(g_wifi_event_group, kConfigTrialStaStoppedBit,
+            pdFALSE, pdFALSE, pdMS_TO_TICKS(1500));
+        cleanup = esp_wifi_set_mode(WIFI_MODE_APSTA);
+        if (cleanup == ESP_OK && !(bits & kConfigTrialStaStoppedBit)) cleanup = ESP_ERR_TIMEOUT;
+    }
+    if (cleanup != ESP_OK) {
+        ESP_LOGE(kTag, "Wi-Fi setup trial cleanup failed: %s", esp_err_to_name(cleanup));
+        return cleanup;
+    }
+    return result;
+}
+
+// 只在试连获取 IP 后写入凭据；任何失败都返回配网页可重试的状态。
 esp_err_t handle_config_save(httpd_req_t *req)
 {
-    if (deskbuddy_ota_busy()) {
-        httpd_resp_set_status(req, "409 Conflict"); return httpd_resp_sendstr(req, "OTA recovery pending; maintenance required before changing configuration");
+    if (!g_ui.in_config_mode) return config_error(req, "403 Forbidden", "请先进入配网模式。");
+    if (deskbuddy_ota_busy() || g_restart_requested.load()) {
+        return config_error(req, "409 Conflict", "设备正忙或即将重启，请稍后再试。");
     }
 
     ESP_LOGI(kTag, "http POST /save content_len=%d", req->content_len);
@@ -1556,24 +1657,58 @@ esp_err_t handle_config_save(httpd_req_t *req)
         else return config_error(req, "400 Bad Request", "配网页只接受 Wi-Fi 名称和密码。");
     }
     if (ssid_fields != 1 || password_fields != 1) return config_error(req, "400 Bad Request", "Wi-Fi 字段缺失或重复。");
-    DeviceConfig next = g_config;
+    DeviceConfig candidate;
     std::string error;
-    if (!set_wifi_credentials(&next, get_form_value(pairs, "ssid"), get_form_value(pairs, "pass"), &error))
+    if (!set_wifi_credentials(&candidate, get_form_value(pairs, "ssid"), get_form_value(pairs, "pass"), &error))
         return config_error(req, "400 Bad Request", error.c_str());
 
-    const esp_err_t save_err = save_config(next);
-    if (save_err != ESP_OK) {
-        return config_error(req, "500 Internal Server Error", "保存失败，请稍后重试。");
+    const esp_err_t trial = try_config_wifi(candidate);
+    if (trial == ESP_ERR_WIFI_NOT_CONNECT)
+        return config_error(req, "422 Unprocessable Content", "未能连接 Wi-Fi，请检查密码、信号和路由器设置后重试。");
+    if (trial != ESP_OK) {
+        ESP_LOGW(kTag, "Wi-Fi setup trial failed: %s", esp_err_to_name(trial));
+        return config_error(req, "503 Service Unavailable", "暂时无法试连 Wi-Fi，请稍后重试。");
     }
 
-    g_config = next;
+    const esp_err_t save_err = save_wifi_credentials(candidate);
+    if (save_err != ESP_OK) {
+        ESP_LOGE(kTag, "Wi-Fi setup save failed: %s", esp_err_to_name(save_err));
+        return config_error(req, "500 Internal Server Error", "Wi-Fi 连接成功，但保存失败，请稍后重试。");
+    }
+    ESP_LOGI(kTag, "Wi-Fi setup verified and saved; restarting");
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     const esp_err_t send_err = httpd_resp_sendstr(
         req,
         "<!doctype html><html lang='zh-CN'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<body style='font:16px/1.5 system-ui;padding:24px'><h1>Wi-Fi 已保存</h1><p>设备正在重启并连接网络，你可以关闭此页面。</p></body></html>");
+        "<body style='font:16px/1.5 system-ui;padding:24px'><h1>Wi-Fi 已连接并保存</h1><p>设备即将重启，你可以关闭此页面。</p></body></html>");
     schedule_restart();
     return send_err;
+}
+
+// HTTP 监听器接受 IPv4 和映射到 IPv6 的 IPv4 地址，配网页只服务热点地址。
+static esp_err_t allow_config_ap_session(httpd_handle_t, int socket_fd)
+{
+    sockaddr_storage local{};
+    socklen_t size = sizeof(local);
+    esp_netif_ip_info_t ap{};
+    if (!g_ap_netif || esp_netif_get_ip_info(g_ap_netif, &ap) != ESP_OK ||
+        getsockname(socket_fd, reinterpret_cast<sockaddr *>(&local), &size) != 0) {
+        return ESP_FAIL;
+    }
+    if (local.ss_family == AF_INET) {
+        const auto &address = reinterpret_cast<const sockaddr_in &>(local);
+        return address.sin_addr.s_addr == ap.ip.addr ? ESP_OK : ESP_FAIL;
+    }
+#if CONFIG_LWIP_IPV6
+    if (local.ss_family == AF_INET6) {
+        const auto &address = reinterpret_cast<const sockaddr_in6 &>(local).sin6_addr;
+        if (IN6_IS_ADDR_V4MAPPED(&address) &&
+            std::memcmp(address.s6_addr + 12, &ap.ip.addr, sizeof(ap.ip.addr)) == 0) {
+            return ESP_OK;
+        }
+    }
+#endif
+    return ESP_FAIL;
 }
 
 // 注册离线配网、附近网络扫描与凭据保存入口；服务器仅随配网模式启动。
@@ -1586,6 +1721,7 @@ void start_http_server()
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.max_uri_handlers = 8;
+    config.open_fn = allow_config_ap_session;
     ESP_ERROR_CHECK(httpd_start(&g_http_server, &config));
 
     httpd_uri_t root = {};
