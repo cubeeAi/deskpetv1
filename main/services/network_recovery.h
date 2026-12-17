@@ -48,7 +48,8 @@ struct ConnectionState {
     void attach_mqtt();
     bool mqtt_connected();
     void mqtt_disconnected();
-    void begin_reconnect();
+    // 工作线程拿到的快照可能已过期，只有当前网络和客户端仍可用才领取重连。
+    bool begin_reconnect(uint32_t expected_wifi_generation);
     void reset_mqtt_readiness();
     void subscriptions_requested(int command_id, int response_id);
     bool subscription_acknowledged(int message_id, int granted_qos);

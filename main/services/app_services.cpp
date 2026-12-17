@@ -258,19 +258,7 @@ void load_config()
 
     load_factory_mqtt_config();
 
-    ESP_LOGI(
-        kTag,
-        "config loaded: ssid='%s', city='%s', lat='%s', lon='%s', tz='%s', theme='%s', mqtt_host='%s', mqtt_port=%d, device_id='%s', secret=%s source=%s",
-        g_config.ssid.c_str(),
-        g_config.city.c_str(),
-        g_config.latitude.c_str(),
-        g_config.longitude.c_str(),
-        g_config.tz.c_str(),
-        g_config.weather_theme.c_str(),
-        g_factory_mqtt.host.c_str(),
-        g_factory_mqtt.port,
-        g_factory_mqtt.device_id.c_str(),
-        g_factory_mqtt.secret == "REPLACE_WITH_DEVICE_SECRET" ? "placeholder" : "present",
+    ESP_LOGI(kTag, "config loaded: wifi_configured=%d source=%s", !g_config.ssid.empty(),
         g_factory_mqtt.loaded_from_factory_nvs ? "factory_nvs" : "firmware_default");
 }
 
@@ -302,7 +290,7 @@ esp_err_t save_config(const DeviceConfig &config)
     if (err == ESP_OK) err = nvs_commit(handle);
     nvs_close(handle);
     if (err == ESP_OK) {
-        ESP_LOGI(kTag, "config saved successfully for ssid='%s'", config.ssid.c_str());
+        ESP_LOGI(kTag, "config saved successfully");
     } else {
         ESP_LOGE(kTag, "config save failed: %s", esp_err_to_name(err));
     }
@@ -947,7 +935,7 @@ void log_telemetry_snapshot(const TelemetrySnapshot &snapshot, const char *mode,
 {
     ESP_LOGI(
         kTag,
-        "telemetry %s: changedProperties=%d wifi=%s mqtt=%s page=%s mood=%s brightness=%d city='%s' theme='%s' lat='%s' lon='%s' temp=%.1f humidity=%d ready=%s",
+        "telemetry %s: changedProperties=%d wifi=%s mqtt=%s page=%s mood=%s brightness=%d theme='%s' ready=%s",
         mode,
         property_count,
         snapshot.wifi_connected ? "true" : "false",
@@ -955,12 +943,7 @@ void log_telemetry_snapshot(const TelemetrySnapshot &snapshot, const char *mode,
         snapshot.current_page.c_str(),
         snapshot.current_mood.c_str(),
         snapshot.brightness,
-        snapshot.city.c_str(),
         snapshot.weather_theme.c_str(),
-        snapshot.latitude.c_str(),
-        snapshot.longitude.c_str(),
-        static_cast<double>(snapshot.temperature),
-        snapshot.humidity,
         snapshot.weather_ready ? "true" : "false");
 }
 
@@ -1050,7 +1033,7 @@ bool resolve_weather_coordinates(double *lat, double *lon)
 
     if (*lat < -90.0 || *lat > 90.0 || *lon < -180.0 || *lon > 180.0) {
         g_weather.status_line = "BAD LAT/LON";
-        ESP_LOGW(kTag, "weather skipped: latitude/longitude out of range lat=%.6f lon=%.6f", *lat, *lon);
+        ESP_LOGW(kTag, "weather skipped: latitude/longitude out of range");
         publish_weather_refresh_failed_event("parse", -31);
         return false;
     }
@@ -1346,7 +1329,10 @@ void start_mqtt()
     mqtt_cfg.credentials.username = g_factory_mqtt.device_id.c_str();
     mqtt_cfg.credentials.authentication.password = g_factory_mqtt.secret.c_str();
     mqtt_cfg.network.disable_auto_reconnect = true;
-    mqtt_cfg.session.keepalive = 120; // Preserve the baseline; do not hide missing PINGRESP by extending it.
+    // 与小夜灯使用相同保活周期，让 SDK 更早发现收不到 PINGRESP 的半开连接。
+    mqtt_cfg.session.keepalive = 60;
+    // 与设备端 8 KiB 消息上限对应，避免传输阻塞时发件箱持续挤占 TLS 堆。
+    mqtt_cfg.outbox.limit = 2 * mqtt_protocol::kMaxMessageBytes;
 
     g_mqtt.client = esp_mqtt_client_init(&mqtt_cfg);
     if (g_mqtt.client == nullptr) {
@@ -1365,69 +1351,6 @@ void start_mqtt()
         g_factory_mqtt.loaded_from_factory_nvs ? "factory_nvs" : "firmware_default");
 }
 
-void log_visible_wifi_networks()
-{
-    if (!network_manager_pause()) {
-        ESP_LOGE(kTag, "diagnostic scan cancelled: network worker did not pause");
-        return;
-    }
-    ESP_LOGI(kTag, "starting wifi scan for diagnostics");
-
-    const esp_err_t disconnect_err = esp_wifi_disconnect();
-    if (disconnect_err != ESP_OK && disconnect_err != ESP_ERR_WIFI_NOT_CONNECT) {
-        ESP_LOGW(kTag, "wifi disconnect before scan failed: %s", esp_err_to_name(disconnect_err));
-    }
-
-    wifi_scan_config_t scan_config = {};
-    scan_config.show_hidden = true;
-
-    const esp_err_t scan_err = esp_wifi_scan_start(&scan_config, true);
-    if (scan_err != ESP_OK) {
-        ESP_LOGW(kTag, "wifi scan start failed: %s", esp_err_to_name(scan_err));
-        return;
-    }
-
-    uint16_t ap_count = 0;
-    if (esp_wifi_scan_get_ap_num(&ap_count) != ESP_OK) {
-        ESP_LOGW(kTag, "wifi scan get ap count failed");
-        return;
-    }
-
-    if (ap_count == 0) {
-        ESP_LOGW(kTag, "wifi scan found no access points");
-        return;
-    }
-
-    std::vector<wifi_ap_record_t> records(ap_count);
-    uint16_t fetched = ap_count;
-    const esp_err_t records_err = esp_wifi_scan_get_ap_records(&fetched, records.data());
-    if (records_err != ESP_OK) {
-        ESP_LOGW(kTag, "wifi scan get records failed: %s", esp_err_to_name(records_err));
-        return;
-    }
-
-    ESP_LOGI(kTag, "wifi scan found %u access points", static_cast<unsigned>(fetched));
-    for (uint16_t i = 0; i < fetched; ++i) {
-        const auto &record = records[i];
-        size_t ssid_len = 0;
-        while (ssid_len < sizeof(record.ssid) && record.ssid[ssid_len] != 0) {
-            ++ssid_len;
-        }
-
-        const std::string ssid_text(reinterpret_cast<const char *>(record.ssid), ssid_len);
-        const std::string ssid_hex = bytes_to_hex(record.ssid, ssid_len);
-        ESP_LOGI(
-            kTag,
-            "scan[%u]: ssid='%s' bytes=%u hex=[%s] rssi=%d auth=%d",
-            static_cast<unsigned>(i),
-            ssid_text.c_str(),
-            static_cast<unsigned>(ssid_len),
-            ssid_hex.c_str(),
-            static_cast<int>(record.rssi),
-            static_cast<int>(record.authmode));
-    }
-}
-
 // 正常联网与配网试连使用相同的 STA 参数；满长 SSID 和十六进制 PSK 无需结尾零。
 static bool make_station_config(const DeviceConfig &config, wifi_config_t &wifi_config)
 {
@@ -1444,8 +1367,7 @@ StationConnectResult connect_station(const DeviceConfig &config)
 {
     ESP_LOGI(
         kTag,
-        "connecting to sta ssid='%s' (bytes=%u)",
-        config.ssid.c_str(),
+        "connecting to sta (ssid_bytes=%u)",
         static_cast<unsigned>(config.ssid.size()));
     if (!network_manager_pause()) {
         ESP_LOGE(kTag, "station setup cancelled: network worker did not pause");
@@ -1467,6 +1389,9 @@ StationConnectResult connect_station(const DeviceConfig &config)
     }
 
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
+    // 桌面常供电场景优先维持收包，减少休眠期间错过 AP 下行的机会。恢复驱动时沿用此设置。
+    const esp_err_t ps = esp_wifi_set_ps(WIFI_PS_NONE);
+    if (ps != ESP_OK) ESP_LOGW(kTag, "station power save unchanged: %s", esp_err_to_name(ps));
     ESP_ERROR_CHECK(esp_wifi_start());
     // 对照选项仅覆盖 STA 发射功率；设置失败保留联网能力并明确记录。
     const esp_err_t power_result = apply_station_tx_power();
@@ -1481,15 +1406,14 @@ StationConnectResult connect_station(const DeviceConfig &config)
         pdMS_TO_TICKS(kWifiConnectTimeoutMs));
 
     if ((bits & kWifiConnectedBit) != 0) {
-        ESP_LOGI(kTag, "connected to wifi ssid=%s", config.ssid.c_str());
+        ESP_LOGI(kTag, "connected to wifi");
         return StationConnectResult::Connected;
     }
 
-    log_visible_wifi_networks();
+    // 15 秒仅是界面等待预算。关联和 DHCP 仍可能有进展，不能主动断开或重置恢复时钟。
+    if (g_wifi_connected.load()) return StationConnectResult::Connected;
     publish_wifi_connect_failed_event(config.ssid, g_mqtt.last_wifi_disconnect_reason, g_mqtt.wifi_retry_count);
     ESP_LOGW(kTag, "wifi initial wait timed out; continuing background station recovery");
-    // 扫描会暂停恢复任务；有保存配置时必须交还控制，不能自动进入配网模式。
-    network_manager_resume();
     return StationConnectResult::Recovering;
 }
 
@@ -2155,35 +2079,17 @@ void update_weather()
 {
     if (!g_wifi_connected.load()) {
         g_weather.status_line = "NO WIFI";
-        ESP_LOGW(
-            kTag,
-            "weather skipped: wifi disconnected city='%s' lat='%s' lon='%s' tz='%s'",
-            g_config.city.c_str(),
-            g_config.latitude.c_str(),
-            g_config.longitude.c_str(),
-            g_config.tz.c_str());
+        ESP_LOGW(kTag, "weather skipped: wifi disconnected");
         return;
     }
     if (!g_mqtt_connected.load()) {
         g_weather.status_line = "NO MQTT";
-        ESP_LOGW(
-            kTag,
-            "weather skipped: mqtt disconnected city='%s' lat='%s' lon='%s' tz='%s'",
-            g_config.city.c_str(),
-            g_config.latitude.c_str(),
-            g_config.longitude.c_str(),
-            g_config.tz.c_str());
+        ESP_LOGW(kTag, "weather skipped: mqtt disconnected");
         return;
     }
     if (!weather_location_configured()) {
         g_weather.status_line = "SET WEATHER";
-        ESP_LOGW(
-            kTag,
-            "weather skipped: latitude/longitude/timezone is incomplete city='%s' lat='%s' lon='%s' tz='%s'",
-            g_config.city.c_str(),
-            g_config.latitude.c_str(),
-            g_config.longitude.c_str(),
-            g_config.tz.c_str());
+        ESP_LOGW(kTag, "weather skipped: latitude/longitude/timezone is incomplete");
         publish_weather_refresh_failed_event("parse", -32);
         return;
     }
@@ -2199,13 +2105,7 @@ void update_weather()
     double lat = 0.0;
     double lon = 0.0;
     if (!resolve_weather_coordinates(&lat, &lon)) {
-        ESP_LOGW(
-            kTag,
-            "weather resolve coordinates failed: city='%s' lat='%s' lon='%s' tz='%s'",
-            g_config.city.c_str(),
-            g_config.latitude.c_str(),
-            g_config.longitude.c_str(),
-            g_config.tz.c_str());
+        ESP_LOGW(kTag, "weather resolve coordinates failed");
         return;
     }
 
@@ -2233,11 +2133,7 @@ void update_weather()
     cJSON_AddStringToObject(payload_obj, "timezone", g_config.tz.c_str());
     cJSON_AddItemToObject(root, "payload", payload_obj);
 
-    char *request_json = cJSON_PrintUnformatted(root);
-    if (request_json != nullptr) {
-        ESP_LOGI(kTag, "weather req raw payload: %s", request_json);
-        cJSON_free(request_json);
-    }
+    // 发布函数负责唯一一次序列化，诊断只关联请求 ID，避免把设备位置写入串口。
 
     if (!mqtt_publish_json(g_mqtt.topic_req, root, 1)) {
         cJSON_Delete(root);
@@ -2250,12 +2146,5 @@ void update_weather()
     g_mqtt.weather_req_id = req_id;
     g_mqtt.weather_req_sent_at = millis();
     g_weather.status_line = "WAIT RESP";
-    ESP_LOGI(
-        kTag,
-        "weather request sent: reqId=%s city='%s' lat=%.6f lon=%.6f tz='%s'",
-        req_id.c_str(),
-        g_config.city.c_str(),
-        lat,
-        lon,
-        g_config.tz.c_str());
+    ESP_LOGI(kTag, "weather request sent: reqId=%s", req_id.c_str());
 }

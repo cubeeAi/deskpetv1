@@ -157,7 +157,7 @@ int main()
         assert(state.signals.transport_failed);
         state.mqtt_disconnected();
         assert(!state.disconnect_requested && state.signals.mqtt_waiting);
-        state.begin_reconnect();
+        assert(state.begin_reconnect(state.wifi_generation));
         assert(state.mqtt_connected());
     }
     // A delayed got-IP callback while paused/stopped never enables business.
@@ -284,7 +284,7 @@ int main()
         state.mqtt_connected(); state.subscriptions_requested(41, 42);
         state.signals.enabled = false;
         assert(!state.subscription_acknowledged(41, 1));
-        state.signals.enabled = true; state.mqtt_disconnected(); state.begin_reconnect();
+        state.signals.enabled = true; state.mqtt_disconnected(); assert(state.begin_reconnect(state.wifi_generation));
         state.mqtt_connected(); state.subscriptions_requested(51, 52);
         assert(!state.subscription_acknowledged(41, 1));
         assert(!state.subscription_acknowledged(42, 1));
@@ -389,5 +389,37 @@ int main()
         state.lost_ip(); state.signals.enabled = false;
         assert(!state.begin_wifi_recovery(true));
     }
-    std::cout << "29 network recovery test groups passed\n";
+    // 已决定重连后短暂丢 IP 或进入配网，旧请求不能消耗新连接的机会。
+    {
+        ConnectionState s; s.signals = station(); assert(acquire_ip(s)); s.attach_mqtt();
+        s.mqtt_disconnected();
+        const auto old = s.wifi_generation;
+        s.lost_ip();
+        assert(!s.begin_reconnect(s.wifi_generation));
+        assert(acquire_ip(s) && !s.begin_reconnect(old) && s.signals.mqtt_waiting);
+        s.signals.enabled = false;
+        assert(!s.begin_reconnect(s.wifi_generation));
+        s.signals.enabled = true;
+        assert(s.begin_reconnect(s.wifi_generation));
+        assert(!s.begin_reconnect(s.wifi_generation));
+        assert(s.mqtt_connected());
+        s.subscriptions_requested(71, 72);
+        assert(!s.subscription_acknowledged(71, 1));
+        assert(s.subscription_acknowledged(72, 1));
+        assert(!s.begin_reconnect(old) && s.signals.mqtt_ready);
+    }
+    // 启动等待到期后，原关联仍享有独立的 DHCP 预算，迟到的有效 IP 可以正常启动 MQTT。
+    {
+        Recovery recovery;
+        ConnectionState s; s.signals = station();
+        assert(recovery.poll(s.signals, 0, 0).action == Action::ConnectWifi);
+        assert(s.associated());
+        for (uint64_t now = 14900; now <= 65000; now += 100)
+            assert(recovery.poll(s.signals, now, 0).action == Action::None);
+        assert(s.got_ip());
+        s.attach_mqtt();
+        assert(s.mqtt_connected());
+        assert(recovery.poll(s.signals, 65001, 0).action == Action::None);
+    }
+    std::cout << "31 network recovery test groups passed\n";
 }

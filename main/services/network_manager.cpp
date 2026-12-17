@@ -333,17 +333,22 @@ void worker(void *)
                 ESP_LOGI(kNetworkTag, "wifi_connect_attempt result=%s", esp_err_to_name(result));
             }
         } else if (decision.action == Action::ReconnectMqtt && state.client) {
-            // Clear before the API: a fast failure callback must not be overwritten.
+            // 回调可在 poll 和本次调用之间更新 IP。先领取本代的重连，再离开临界区调用 SDK。
             portENTER_CRITICAL(&s_lock);
-            s_mailbox.begin_reconnect();
+            const bool needed = s_mailbox.client == state.client && s_mailbox.begin_reconnect(state.wifi_generation);
             portEXIT_CRITICAL(&s_lock);
-            result = esp_mqtt_client_reconnect(state.client);
-            if (result != ESP_OK) {
-                portENTER_CRITICAL(&s_lock);
-                if (!s_mailbox.signals.mqtt_connected) s_mailbox.signals.mqtt_waiting = true;
-                portEXIT_CRITICAL(&s_lock);
+            if (needed) {
+                result = esp_mqtt_client_reconnect(state.client);
+                if (result != ESP_OK) {
+                    portENTER_CRITICAL(&s_lock);
+                    if (!s_mailbox.transport_connected) s_mailbox.signals.mqtt_waiting = true;
+                    portEXIT_CRITICAL(&s_lock);
+                }
+                ESP_LOGI(kNetworkTag, "mqtt_reconnect_attempt result=%s", esp_err_to_name(result));
+            } else {
+                // 释放已失效的在途标记，避免网络快速恢复后仍等满 30 秒。
+                policy.failed(Action::ReconnectMqtt, now, esp_random());
             }
-            ESP_LOGI(kNetworkTag, "mqtt_reconnect_attempt result=%s", esp_err_to_name(result));
         } else if (decision.action == Action::RestartWifi || decision.action == Action::RebuildWifi) {
             const bool rebuild = decision.action == Action::RebuildWifi;
             const WifiDriverResult report = recover_station_driver(rebuild, fence_default_events, claim_wifi_recovery);

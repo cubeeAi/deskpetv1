@@ -132,11 +132,15 @@ void ConnectionState::mqtt_disconnected()
     ++signals.mqtt_failures;
 }
 
-void ConnectionState::begin_reconnect()
+// 在同一临界区内核对网络代次和 SDK 等待态，拒绝晚到的旧重连决策。
+bool ConnectionState::begin_reconnect(uint32_t expected_wifi_generation)
 {
+    if (!signals.enabled || !signals.ip_ready || !signals.mqtt_enabled || !signals.mqtt_waiting ||
+        transport_connected || disconnect_requested || wifi_generation != expected_wifi_generation) return false;
     reset_mqtt_readiness();
     signals.mqtt_waiting = false;
     mqtt_generation = wifi_generation;
+    return true;
 }
 
 uint64_t Recovery::delay(uint32_t failures, uint32_t random)
