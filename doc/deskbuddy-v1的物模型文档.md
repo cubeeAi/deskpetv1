@@ -1,6 +1,6 @@
 # DeskBuddy V1 固件物模型
 
-产品标识为 `CBDBTHKJHOJH`，硬件型号为 `CB-DPT-001`，硬件是 ESP32-C3 / 128×64 OLED / 触摸输入。`deskbuddy-v1` 用作项目和文件短名；实际身份常量见 [deskbuddy_identity.h](../main/services/ota/deskbuddy_identity.h)。平台导入定义为 [deskbuddy-v1-thing-model.json](deskbuddy-v1-thing-model.json)，包含 16 个属性、3 个服务、4 个事件，5 个属性可写。
+产品标识为 `CBDBTHKJHOJH`，硬件型号为 `CB-DPT-001`，硬件是 ESP32-C3 / 128×64 OLED / 触摸输入。`deskbuddy-v1` 用作项目和文件短名；实际身份常量见 [deskbuddy_identity.h](../main/services/ota/deskbuddy_identity.h)。平台导入定义为 [deskbuddy-v1-thing-model.json](deskbuddy-v1-thing-model.json)，包含 16 个属性、3 个服务、5 个事件，5 个属性可写。
 
 ## 属性
 
@@ -78,6 +78,7 @@ getWeather 请求 payload 仍平铺 city、latitude、longitude、timezone。响
 | configPortalEntered | info | reason=boot_hold/wifi_connect_failed/missing_wifi_config/touch_hold/remote_command |
 | wifiConnectFailed | alert | ssid、ESP 原因码 reason、retryCount；不含密码 |
 | weatherRefreshFailed | alert | stage=request/response/parse/timeout、数值 statusCode |
+| networkRecovered | info | reason、offlineMs、wifiReason、mqttErrorType、socketErrno、tlsError、connackCode，见 [重连诊断](MQTT通讯文档.md#重连诊断) |
 
 事件携带 messageId 和毫秒 timestamp。普通事件的 MQTT outbox 只在本次进程存活期间保留，未连上 MQTT 时产生的事件不保证补报。OTA 的 otaProgress 属于平台 OTA 协议，其任务和发件箱另行持久化。
 

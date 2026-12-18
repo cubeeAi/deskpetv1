@@ -91,6 +91,8 @@ idf.py -p COM5 flash
 
 设备 secret、出厂 Excel、NVS CSV/BIN 和每台设备专用烧录包均包含私有信息，应留在 Git 忽略的本地目录中。通用应用与 OTA 包不得携带这些凭据。
 
+1.1.5 起，断线恢复后可在设备事件中查询 `networkRecovered` 的断线信号、离线毫秒数与 SDK 错误码。详见 [重连诊断](doc/MQTT通讯文档.md#重连诊断)。
+
 ## OTA 升级
 
 产品标识、硬件型号和固件版本统一维护在 [deskbuddy_identity.h](main/services/ota/deskbuddy_identity.h)，主控模块为 `MAIN/FIRMWARE`。设备校验签名清单、兼容范围、镜像大小与摘要，写入非活动槽位，并在启动后确认或回滚。

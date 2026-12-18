@@ -1,4 +1,5 @@
 #include "services/network_recovery.h"
+#include "services/network_diagnostics.h"
 
 #include <cassert>
 #include <cstdint>
@@ -421,5 +422,46 @@ int main()
         assert(s.mqtt_connected());
         assert(recovery.poll(s.signals, 65001, 0).action == Action::None);
     }
-    std::cout << "31 network recovery test groups passed\n";
+    // 冷启动和首次认证失败不算离线。一次无线掉线跨越多次连接失败，只保留最初证据。
+    {
+        net_diag_t d{};
+        net_report_t r{};
+        net_diag_lost(&d, 5, NET_LOSS_WIFI, 2);
+        assert(net_diag_ready(&d, 30) && !net_diag_peek(&d, 30, &r));
+        net_diag_lost(&d, 100, NET_LOSS_WIFI, 8);
+        net_diag_lost(&d, 150, NET_LOSS_IP, 0);
+        net_diag_lost(&d, 300, NET_LOSS_WIFI, 201);
+        net_diag_error(&d, 330, 1, 104, 7, 0);
+        net_diag_error(&d, 400, 2, 0, 0, 5);
+        assert(!net_diag_peek(&d, 500, &r));
+        assert(net_diag_ready(&d, 30100) && net_diag_ready(&d, 30101));
+        assert(net_diag_peek(&d, 30101, &r));
+        assert(r.offline_ms == 30000 && r.wifi_reason == 8 && r.cause == NET_LOSS_WIFI);
+        assert(r.mqtt_error == 1 && r.socket_errno == 104 && r.tls_error == 7 && !r.connack);
+        char json[384];
+        assert(net_diag_json(&r, 42, 1790899200000ULL, json, sizeof(json)));
+        assert(strstr(json, "\"eventId\":\"networkRecovered\"") && strstr(json, "\"offlineMs\":30000"));
+        assert(!net_diag_json(&r, 42, 10, json, 20));
+        assert(!net_diag_peek(&d, 32100, &r) && net_diag_peek(&d, 32101, &r));
+        net_diag_sent(&d, r.sequence);
+        assert(!net_diag_peek(&d, 35000, &r));
+    }
+    // TCP 错误可以先于断开，过期错误不得污染下一轮。起始时刻跨越 32 位毫秒回绕。
+    {
+        net_diag_t d{};
+        net_report_t r{};
+        const uint64_t t = UINT32_MAX;
+        assert(net_diag_ready(&d, 0));
+        net_diag_error(&d, t - 30, 1, 110, 0, 0);
+        net_diag_lost(&d, t, NET_LOSS_MQTT, 0);
+        assert(net_diag_ready(&d, t + 5800) && net_diag_peek(&d, t + 5800, &r));
+        assert(r.socket_errno == 110 && r.offline_ms == 5800 && r.wifi_reason == 0);
+        net_diag_error(&d, t + 6000, 1, 104, 0, 0);
+        net_diag_lost(&d, t + 9000, NET_LOSS_IP, 0);
+        assert(net_diag_ready(&d, t + 9100));
+        net_diag_sent(&d, r.sequence);
+        assert(net_diag_peek(&d, t + 9100, &r) && r.cause == NET_LOSS_IP && r.socket_errno == 0);
+        assert(!r.mqtt_error && r.offline_ms == 100 && r.sequence == 2);
+    }
+    std::cout << "33 network recovery test groups passed\n";
 }

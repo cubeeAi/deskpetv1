@@ -27,6 +27,8 @@ constexpr EventBits_t kWifiLifecycle = BIT2;
 ESP_EVENT_DEFINE_BASE(kNetworkFenceEvent);
 esp_event_handler_instance_t s_fence_handler;
 portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+// 与连接状态共用同一把锁。诊断队列不随高频 Mailbox 快照复制。
+net_diag_t s_diag{};
 struct Mailbox : deskbuddy_network::ConnectionState {
     esp_mqtt_client_handle_t client = nullptr;
     int wifi_reason = 0;
@@ -437,6 +439,9 @@ bool network_manager_pause()
     if (!s_control) return true;
     portENTER_CRITICAL(&s_lock);
     s_mailbox.signals.enabled = false;
+    // 主动切换配网不会启动一次离线计时。
+    s_diag.armed = false;
+    s_diag.current = {};
     g_mqtt_connected.store(false);
     const uint32_t request = ++s_mailbox.pause_request;
     portEXIT_CRITICAL(&s_lock);
@@ -454,6 +459,7 @@ void network_manager_resume()
     xEventGroupClearBits(s_control, kPaused);
     portENTER_CRITICAL(&s_lock);
     s_mailbox.signals.enabled = true;
+    s_diag.armed = s_mailbox.signals.mqtt_ready && s_mailbox.signals.ip_ready;
     g_mqtt_connected.store(s_mailbox.signals.mqtt_ready && s_mailbox.signals.ip_ready &&
         s_mailbox.signals.mqtt_connected && !s_mailbox.disconnect_requested);
     portEXIT_CRITICAL(&s_lock);
@@ -510,6 +516,7 @@ void network_manager_wifi_stopped()
 {
     portENTER_CRITICAL(&s_lock);
     ++s_mailbox.wifi_stop_events;
+    if (!s_mailbox.wifi_recovering) net_diag_lost(&s_diag, now_ms(), NET_LOSS_STOP, 0);
     if (!s_mailbox.wifi_recovering) {
         s_mailbox.signals.wifi_started = false;
         s_mailbox.signals.wifi_associated = false;
@@ -523,6 +530,7 @@ void network_manager_wifi_disconnected(int reason)
 {
     portENTER_CRITICAL(&s_lock);
     if (!s_mailbox.wifi_recovering) {
+        net_diag_lost(&s_diag, now_ms(), NET_LOSS_WIFI, reason);
         s_mailbox.wifi_reason = reason;
         ++s_mailbox.signals.wifi_failures;
         s_mailbox.signals.wifi_associated = false;
@@ -535,6 +543,8 @@ void network_manager_lost_ip()
 {
     portENTER_CRITICAL(&s_lock);
     if (!s_mailbox.wifi_recovering) {
+        // 即使先收到断开事件再丢 IP，也只记录一次，起点不变。
+        if (s_mailbox.signals.ip_ready) net_diag_lost(&s_diag, now_ms(), NET_LOSS_IP, 0);
         // 仍关联时丢失 IP 是新的 DHCP 阶段，不把此前在线时长算成 DHCP 耗时。
         if (s_mailbox.signals.ip_ready && s_mailbox.signals.wifi_associated)
             s_mailbox.dhcp_started_at_ms = now_ms();
@@ -611,7 +621,10 @@ bool network_manager_mqtt_subscribed(int message_id, int granted_qos)
     }
     g_mqtt_connected.store(s_mailbox.signals.mqtt_ready && s_mailbox.signals.enabled &&
         s_mailbox.signals.ip_ready && !s_mailbox.disconnect_requested);
+    // 当前代的两条订阅均成功才结束计时，拒绝旧连接迟到的 SUBACK。
+    const bool stored = !became_ready || !g_mqtt_connected.load() || net_diag_ready(&s_diag, now_ms());
     portEXIT_CRITICAL(&s_lock);
+    if (!stored) ESP_LOGW(kNetworkTag, "networkRecovered queue full");
     wake();
     return became_ready;
 }
@@ -629,6 +642,7 @@ void network_manager_mqtt_received()
 void network_manager_mqtt_disconnected()
 {
     portENTER_CRITICAL(&s_lock);
+    net_diag_lost(&s_diag, now_ms(), NET_LOSS_MQTT, 0);
     s_mailbox.mqtt_disconnected();
     s_mailbox.disconnect_submitted = false;
     s_mailbox.next_disconnect_at_ms = 0;
@@ -643,7 +657,31 @@ void network_manager_mqtt_error(const esp_mqtt_error_codes_t *error)
     ++s_mailbox.errors;
     s_mailbox.error_at_ms = now_ms();
     s_mailbox.error = error ? *error : esp_mqtt_error_codes_t{};
+    // SDK 按错误类型复用字段，不把无效的 CONNACK 值解释为套接字错误。
+    if (error && error->error_type == MQTT_ERROR_TYPE_TCP_TRANSPORT) {
+        net_diag_error(&s_diag, s_mailbox.error_at_ms, error->error_type,
+                       error->esp_transport_sock_errno, error->esp_tls_last_esp_err, 0);
+    } else if (error && error->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED) {
+        net_diag_error(&s_diag, s_mailbox.error_at_ms, error->error_type, 0, 0, error->connect_return_code);
+    }
     s_mailbox.signals.transport_failed = error && error->error_type == MQTT_ERROR_TYPE_TCP_TRANSPORT;
     portEXIT_CRITICAL(&s_lock);
     wake();
+}
+
+// 锁内只复制固定大小的记录，序列化和 MQTT 入队都在锁外进行。
+bool network_manager_peek_report(net_report_t *report)
+{
+    portENTER_CRITICAL(&s_lock);
+    const bool ready = g_mqtt_connected.load() && net_diag_peek(&s_diag, now_ms(), report);
+    portEXIT_CRITICAL(&s_lock);
+    return ready;
+}
+
+// 确认的是 outbox 接管；传输 PUBACK 由 ESP-MQTT 处理。
+void network_manager_report_sent(uint32_t sequence)
+{
+    portENTER_CRITICAL(&s_lock);
+    net_diag_sent(&s_diag, sequence);
+    portEXIT_CRITICAL(&s_lock);
 }

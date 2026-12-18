@@ -1177,9 +1177,28 @@ void queue_mqtt_response(const std::string &payload)
     g_pending_responses.push_back(payload);
 }
 
+// 恢复事件使用独立的 QoS 1 报文，避免普通周期遥测丢失时一并丢失故障信息。
+static void publish_recovery_report()
+{
+    net_report_t report;
+    if (!network_manager_peek_report(&report)) return;
+    static const uint64_t nonce = (static_cast<uint64_t>(esp_random()) << 32) | esp_random();
+    char json[384];
+    if (!net_diag_json(&report, nonce, current_timestamp_ms(), json, sizeof(json)) ||
+        !mqtt_enqueue_payload(g_mqtt.topic_event, json, 1)) {
+        ESP_LOGW(kTag, "networkRecovered enqueue failed");
+        return;
+    }
+    network_manager_report_sent(report.sequence);
+    ESP_LOGI(kTag, "networkRecovered queued offlineMs=%llu wifiReason=%d mqttErrorType=%d socketErrno=%d",
+             static_cast<unsigned long long>(report.offline_ms), report.wifi_reason,
+             report.mqtt_error, report.socket_errno);
+}
+
 // 主循环作为独立于 MQTT 任务的业务 worker，串行更新配置、天气和显示对象。
 void poll_mqtt_work()
 {
+    if (g_mqtt_connected.load()) publish_recovery_report();
     static unsigned last_revision = 0;
     const unsigned revision = g_mqtt_connection_revision.load();
     if (revision != last_revision) {

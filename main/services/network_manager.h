@@ -1,5 +1,7 @@
 #pragma once
 
+#include "network_diagnostics.h"
+
 extern "C" {
 #include "esp_err.h"
 #include "mqtt_client.h"
@@ -27,3 +29,7 @@ bool network_manager_mqtt_subscribed(int message_id, int granted_qos);
 void network_manager_mqtt_received();
 void network_manager_mqtt_disconnected();
 void network_manager_mqtt_error(const esp_mqtt_error_codes_t *error);
+
+// 只由业务主循环消费，入队成功后再确认，SDK 重投沿用原消息 ID。
+bool network_manager_peek_report(net_report_t *report);
+void network_manager_report_sent(uint32_t sequence);

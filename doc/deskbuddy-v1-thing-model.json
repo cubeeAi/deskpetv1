@@ -1309,6 +1309,82 @@
       ],
       "description": "设备请求、处理或解析天气失败或超时时上报。MQTT 响应可能只含 UPSTREAM_ERROR 等字符串 code，不能将其直接写入 int statusCode。",
       "sortOrder": 40
+    },
+    {
+      "identifier": "networkRecovered",
+      "name": "网络连接恢复",
+      "eventType": "info",
+      "description": "成功联网后发生中断，恢复可用时上报一次。首次联网不报。各错误码为 0 表示未获得对应错误信息。",
+      "outputParams": [
+        {
+          "identifier": "reason",
+          "name": "首次失效信号",
+          "dataType": "string",
+          "required": true,
+          "specs": {
+            "maxLength": 32
+          },
+          "description": "WIFI_DISCONNECTED 无线断开，WIFI_STOPPED 接口停止，IP_LOST 丢失地址，MQTT_DISCONNECTED 会话断开。"
+        },
+        {
+          "identifier": "offlineMs",
+          "name": "离线时长",
+          "dataType": "int",
+          "required": true,
+          "specs": {
+            "min": 0,
+            "unit": "ms"
+          },
+          "description": "本次启动内，从首次失效回调到会话重新可用的单调时钟差值。"
+        },
+        {
+          "identifier": "wifiReason",
+          "name": "Wi-Fi 断开原因码",
+          "dataType": "int",
+          "required": true,
+          "specs": {
+            "min": 0
+          },
+          "description": "本轮首个可用的 ESP Wi-Fi 断开原因码。"
+        },
+        {
+          "identifier": "mqttErrorType",
+          "name": "MQTT 错误类型",
+          "dataType": "int",
+          "required": true,
+          "specs": {
+            "min": 0
+          },
+          "description": "ESP-MQTT 的 TCP 传输错误或连接被拒错误类型。"
+        },
+        {
+          "identifier": "socketErrno",
+          "name": "TCP 套接字错误码",
+          "dataType": "int",
+          "required": true,
+          "specs": {},
+          "description": "传输层报告的 socket errno。"
+        },
+        {
+          "identifier": "tlsError",
+          "name": "TLS 错误码",
+          "dataType": "int",
+          "required": true,
+          "specs": {},
+          "description": "传输层报告的 esp_tls_last_esp_err。"
+        },
+        {
+          "identifier": "connackCode",
+          "name": "MQTT 连接拒绝码",
+          "dataType": "int",
+          "required": true,
+          "specs": {
+            "min": 0
+          },
+          "description": "连接被拒时 SDK 返回的 CONNACK 码。"
+        }
+      ],
+      "sortOrder": 50
     }
   ]
 }

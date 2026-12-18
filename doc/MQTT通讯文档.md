@@ -120,6 +120,15 @@ MQTT 协议层 PUBACK 与 `cmd/ack` 独立。PUBACK 不代表命令执行完成�
 - 缓存跨 MQTT 重连保留，位于 RAM；设备重启或终态记录被替换后不保证去重。涉及跨重启不可重复的动作，需要另行实现持久化幂等。
 - 普通命令以 `reqId` 为去重键，不比较重复请求的载荷；调用方不能复用同一 `reqId` 表示不同操作。4 条在途命令和 12 条回执缓存也不代表 MQTT outbox 的传输容量。
 
+### 重连诊断
+
+从 1.1.5 起，设备在首次联网成功后记录同一次启动中的掉线。恢复时向 `cubee/{deviceId}/event` 发送一条 QoS 1 的 `networkRecovered` 信息事件。命令和响应订阅均确认后才结束计时。首次联网不报，连续重试保留最早的失效时间。可在设备事件列表按 `networkRecovered` 查询。
+
+- `reason` 是首次观察到的失效信号，可取 `WIFI_DISCONNECTED`、`WIFI_STOPPED`、`IP_LOST` 或 `MQTT_DISCONNECTED`。先后出现的错误可能来自不同层，不能单凭原因码判断根因。
+- `offlineMs` 使用设备单调时钟计算，从首次失效回调到会话恢复，不含上报排队时间。`timestamp` 使用发送时的 Unix 毫秒时间。
+- `wifiReason` 是本轮首个有效的 Wi-Fi 断开码。`mqttErrorType`、`socketErrno`、`tlsError` 和 `connackCode` 分别记录 MQTT 错误类型、套接字错误、ESP-TLS 错误和连接拒绝码。0 表示没有取得相应错误信息。
+- 故障只保存在内存中，断电或重启不会跨启动补报。设备最多暂存两条等待入队的事件，满时记录串口告警并丢弃新记录。入队失败至少间隔 2 秒重试，沿用 `messageId`，成功入队后由 MQTT outbox 处理重投。
+
 ## 4. 遥测与事件
 
 每次连接后以及每 40 秒上报全量遥测，业务状态变化后上报增量。顶层公共字段为 `schemaVersion`、秒级 `ts` 和固件填充的 `firmwareVersion`；位置使用完整 `location` 对象，完整版本快照使用 `versionInfo`。普通遥测不包含顶层 `version`、`city`、`latitude`、`longitude` 或 `timezone`。
